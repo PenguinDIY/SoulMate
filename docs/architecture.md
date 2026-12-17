@@ -1,0 +1,179 @@
+# SoulMate 架构说明
+
+SoulMate 是四个独立服务之间的**编排层**：KWS、ASR、Animus、CosyVoice 各自运行、持有模型并通过 HTTP 暴露接口；SoulMate 负责适配器、配置、KWS 监听、串行管线和本地持久化。本文描述这些边界以及扩展方式；使用说明见 [README](../README.md)。
+
+## 运行时组件
+
+| 组件 | 默认地址 | 职责 |
+| --- | --- | --- |
+| SoulMate（FastAPI/Uvicorn） | `http://127.0.0.1:8787` | 管理面板、REST API、适配器与配置、运行队列、KWS 监听器、JSON/音频存储 |
+| KWS | `http://127.0.0.1:50020` | 唤醒词、声纹注册与校验、保存录音、事件日志 `/api/events`、录音 `/api/recordings/{id}/audio` |
+| ASR | `http://127.0.0.1:50010` | 本地语音转写，兼容 OpenAI 转写端点 |
+| Animus | `http://127.0.0.1:7788` | 流式对话、Provider/模型、人格、会话与长期记忆 |
+| CosyVoice | `http://127.0.0.1:50000` | 已保存音色的 WAV 合成，音色列表 `/api/voices` |
+
+SoulMate 进程内主要有三块：`app.py`（FastAPI 与鉴权）、`SettingsStore`（配置）和 `PipelineManager`（适配器、运行、监听、存储）。HTTP 请求处理与后台运行共用同一个事件循环。所有下游调用由 `httpx.AsyncClient` 发出，适配器显式设置 `trust_env=False`，本地服务流量不经过系统代理。
+
+## 请求生命周期
+
+面板录音/上传与 KWS 监听最终都调用 `PipelineManager.submit_audio()`；面板文本调用 `submit_text()`。音频提交同步校验大小并把输入落到 `data/audio`，文本提交校验字符数；两者都会创建 `queued` 运行、写入 `data/runs`，再以 `asyncio.create_task` 启动执行并立即返回。下面的时序图展示语音路径；文本路径跳过 ASR，直接进入 LLM。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as SoulMate
+    participant K as KWS
+    participant A as ASR
+    participant L as Animus
+    participant C as CosyVoice
+    participant P as 管理面板
+
+    Note over S: KWS 监听器按轮询取得事件（细节见后文）
+    S->>K: GET /api/events?after=cursor
+    K-->>S: 事件（recording_saved）
+    S->>K: GET /api/recordings/{id}/audio
+    K-->>S: WAV 录音
+    S->>S: submit_audio()，写入输入音频和 queued 运行
+    S->>A: POST /v1/audio/transcriptions
+    A-->>S: 转写文本
+    Note over S: strip_wake_prefix()（可选），随后进入串行锁
+    S->>L: POST /api/chat（SSE，按 session_mode 选择会话）
+    L-->>S: delta / reasoning / done 事件
+    S->>C: POST /api/tts（spk、speed、format=wav）
+    C-->>S: WAV
+    S->>S: 写入 output.wav、run 状态 succeeded
+    loop 面板轮询
+        P->>S: GET /api/runs
+        S-->>P: 运行状态、转写、回复
+    end
+    P->>S: GET /api/runs/{id}/audio
+    S-->>P: 合成 WAV
+    P-->>P: 显示回复并播放
+```
+
+文本入口在创建运行时把 ASR 阶段标为 `skipped`。KWS 录制的元数据会随输入保存，但管线仍会对音频执行自己的 ASR 阶段（KWS 的 `auto_transcribe` 不代替这一步）。提交接口不等待执行结果；前端依赖 `/api/runs` 轮询以及每个阶段写入的信息。
+
+## 适配器层
+
+`adapters/base.py` 定义 `BaseAdapter`、`OptionField`、统一的错误 `AdapterError` 和结果类型 `HealthResult`、`ASRResult`、`LLMResult`、`TTSResult`。适配器不直接依赖 `SettingsStore`，只接收配置字典；HTTP 共性集中在基类：`_request()` 统一拼接 base URL、附加 `Authorization: Bearer <api_key>`（如有）、把超时和网络错误翻译为 `AdapterError`；`_get_json()`、`_get_bytes()` 处理 JSON 与二进制；`client()` 懒创建连接池，`aclose()` 关闭。`_timeout()` 优先读取选项里的 `timeout_seconds`。默认 `health()` 请求 `GET /`；默认 `remote_state()` 只返回健康结果。
+
+| 角色 | 管线调用 | 适配器需要/可选实现 |
+| --- | --- | --- |
+| `wake` | 监听器调用 `baseline_cursor()`、`poll(cursor)` | 返回 `PollResult(cursor, recordings, errors)`；`supports_watch` 为真才会启动监听；KWS 另有 `remote_state`/`remote_update`/`remote_action` |
+| `asr` | `transcribe(audio, filename, content_type)` | 返回 `ASRResult`；本地 kind 用 `/v1/audio/transcriptions`，`openai_asr` 用 `/audio/transcriptions` |
+| `llm` | `chat(message, *, on_delta=None)` | 返回 `LLMResult`；Animus 通过 SSE 解析 `meta`/`delta`/`reasoning`/`done`/`error`/`state`/`memory`，`on_delta` 累积流式回复；`openai_llm` 非流式 |
+| `tts` | `synth(text)` | 返回 `TTSResult(audio, content_type)`；CosyVoice 在未指定音色时先调用 `/api/voices` 取第一个，并校验 WAV 的 RIFF 头 |
+
+`wake.KWSWakeAdapter` 的 `remote_update()` 只接受 `speaker_threshold`、`wake_threshold`、`auto_transcribe`；`remote_action()` 支持 `restart`、`enable`、`disable`。Animus 的 `remote_state()` 汇总 `/api/providers`、`/api/personas`、`/api/persona`、`/api/sessions`；动作包括 `switch_persona`、`set_default_model`、`reset_latest_session`。CosyVoice 的 `remote_state()` 返回音色列表。`manual` 唤醒仅有健康检查，不实现轮询。
+
+适配器通过 `adapters/__init__.py` 的 `KINDS` 注册，并用 `ROLE_META` 提供角色标签和默认 kind。`role_metadata()` 根据类和 `option_fields()` 自动生成 `/api/adapters` 的元数据与面板表单结构。`create_adapter()` 是唯一按 `role + kind` 实例化适配器的入口。
+
+## 配置：校验、脱敏与热切换
+
+- **加载与规范化**：`SettingsStore` 首次启动写入默认配置；已有文件经 `normalize_config()` 校验，加载时四个 role 之外的模块键会被忽略，`PUT` 更新时未知角色键则被拒绝；未知选项键被忽略，缺失字段使用默认值或当前值。每个 kind 的选项类型由 `OptionField` 声明并逐一校验：`text`/`textarea`、`boolean`（接受 true/false 等字符串）、`number`（范围与整数转换）、`select`、`list`（逗号/换行或数组）。非 `manual` 的 base URL 必须为 http/https；管线参数范围在 `DEFAULT_PIPELINE` 中固定（`retain_runs` 1–1000、`max_audio_mb` 1–200、`max_text_chars` 100–20000）。
+- **模块更新**：`_apply_module()` 在 kind 变化时按新 kind 重建默认选项并保留旧 `api_key`，在 kind 不变时以当前选项为底覆盖提交值；`api_key` 留空表示不变，`clear_api_key: true` 才清空。地址去掉尾斜杠。
+- **写入**：配置先写 `config.json.tmp` 再原子替换，并尝试 `chmod 600`；解析失败时把旧文件改名为 `config.broken-<时间戳>.json`，再用默认配置继续启动。
+- **脱敏**：`public_config()` 移除真实 `api_key`，只返回 `has_api_key` 与 `api_key_preview`（少于 12 字符显示至多 8 个圆点，否则首 4 位 + `…` + 末 4 位）。
+- **热切换**：`PUT /api/config` 先调用 `store.update()` 保存，再调用 `manager.apply_config()`：预先构建全部新适配器 → 停止 KWS 监听器 → 等待运行锁 → 替换配置和适配器 → 关闭旧适配器 → 重新裁剪运行 → 启动监听器。因此新配置不会中断正在运行的一轮（它等锁释放），旧适配器也不会在仍有阶段使用时被关闭。配置持久化发生在应用之前；如果应用阶段抛错，HTTP 返回 500，文件中的值已是新配置。
+
+## KWS 监听器与游标
+
+监听任务由 `_start_watcher()` 在 `wake.enabled` 为真、适配器 `supports_watch` 为真且服务未关闭时创建；启动、热切换配置都会重建任务。游标保存在监听任务内，并镜像到内存 watcher 状态供 `/api/status` 展示；不写入配置或运行记录。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as PipelineManager 监听任务
+    participant AD as KWSWakeAdapter
+    participant K as KWS
+
+    M->>AD: baseline_cursor()
+    AD->>K: GET /api/events?after=0&limit=1
+    K-->>AD: events / last_id
+    AD-->>M: 初始 cursor = 最后一条事件 ID（无事件则 last_id）
+    loop 每 max(0.2, poll_interval) 秒
+        M->>AD: poll(cursor)
+        AD->>K: GET /api/events?after=cursor&limit=200
+        K-->>AD: events 与 last_id
+        alt last_id 小于 cursor（KWS 事件日志重置）
+            AD->>K: GET /api/events?after=0&limit=200
+            K-->>AD: 从 0 开始的事件
+        end
+        opt 每个 recording_saved、accepted 非 false 且带录音 ID
+            AD->>K: GET /api/recordings/{id}/audio
+            K-->>AD: WAV 或错误
+        end
+        AD-->>M: PollResult(next_cursor, recordings, errors)
+        M->>M: 更新 watcher 状态；逐条 submit_audio()；推进 cursor
+    end
+```
+
+- 基线读取失败时任务进入 `error` 并稍后重试；一旦取得基线，循环只拉取 `after=cursor`。因此**启动前积压的录音不会被补播**，保存配置或重启会重新取基线，切换期间的录音也会跳过。
+- `next_cursor` 是本批最后一条事件 ID；没有事件时用响应的 `last_id`。只在事件类型为 `recording_saved`、`accepted` 不是 `false` 且存在录音 ID 时下载音频；下载失败的 ID 记入 `errors`，但游标仍推进，失败的旧录音不会重试。
+- 监听器把 `state`（`starting`/`watching`/`error`）、`cursor`、`last_poll_at`、`last_event_at`、`last_error`、`triggered` 暴露给 `/api/status`。每收到可提交录音会更新 `last_event_at` 和 `triggered`；拉取结果中的 `errors` 会合入 `last_error`，单条音频异常和入队异常也写入 `last_error`。
+- 取消监听任务使用 `asyncio.CancelledError` 直接传播；任务内部异常捕获后按有无基线等待 1 或 2 秒。停止服务时任务先被取消，再关闭适配器。
+
+## 串行管线、阶段与持久化
+
+- 运行创建后状态为 `queued`，获取 `_run_lock` 后进入 `running`；每个阶段按 `input` → `asr` → `llm` → `tts` 推进，阶段状态为 `pending`、`running`、`done`、`failed` 或 `skipped`。文本输入的 ASR 为 `skipped`。失败会中止后续阶段，失败被归属到当时阶段（`_StageFailure`）；流式产生的 `partial_reply` 和已产生的文本/音频仍留在运行中。
+- 全局锁保证同一时刻只有一个运行执行，即使请求或 KWS 事件同时到达也只是排队。这是单用户本地应用的简化设计，也意味着 TTS 合成慢时会阻塞下一轮。
+- 所有运行和阶段转换都通过 `_save_run()` 原子写入 `data/runs/<id>.json`。启动加载时会扫描运行文件，把遗留的 `queued`/`running` 改判为 `failed`（“服务在运行完成前重启”）。取消任务也按同样方式标记失败。
+- 输入音频写入 `data/audio/<id>.input.<ext>`（扩展名由文件名或 content-type 确定，支持 WAV/MP3/M4A/WebM/OGG/FLAC 等）；合成结果固定写为 `<id>.output.wav`。`public_run()` 去掉内部 `input.file` 和 `output_file`，API 用 `input` / `output_audio_url` 暴露受控读取入口。
+- 裁剪按 `retain_runs` 进行：优先删除最旧的终态（`succeeded`/`failed`）运行及其 JSON 和音频；没有终态可删时停止。裁剪发生在启动、每次运行结束和热切换配置后。`summary()` 按总运行、活动运行、成功、失败统计。
+- 运行记录没有数据库或索引，启动时读取全部 JSON 到内存，API 列表按 `created_at` 倒序；适合单用户、数百条以内的本地记录。
+
+## 安全模型
+
+- `SOULMATE_ACCESS_TOKEN` 在 `create_app()` 时读取，空值表示关闭。中间件检查路径以 `/api` 开头且不属于 `/api/health`、`/api/docs`、`/api/openapi.json` 的请求，读取 `X-SoulMate-Token` 并用 `hmac.compare_digest` 与令牌比较；失败返回 401 JSON。`/api` 响应加 `Cache-Control: no-store`。
+- 令牌保护的是 API，不保护 `/`、`/index.html`、`/static/*` 等静态资源；面板能在没有令牌时加载，但随后会因 401 弹窗并向浏览器 localStorage 写入用户输入的令牌。不存在账号、角色或会话 Cookie；所有客户端共享一个令牌。
+- 默认监听 `127.0.0.1`，适合只在本机使用。内置服务没有 TLS，跨机访问需由调用方或反向代理提供加密；共享令牌模式不等同于多用户权限隔离。
+- `data/config.json` 保存下游 API Key，写入后尝试设置 0600（在 Windows 上权限语义有限）；公共 API 只返回脱敏预览。运行记录含用户文本、回复、用量和录音元数据，需按敏感数据保护。
+
+## 新增一个适配器
+
+1. 在对应的 `adapters/<role>.py` 定义 `BaseAdapter` 子类，声明 `role`、`kind`、`label`、`description`、`default_base_url`、`supports_remote`（唤醒还要 `supports_watch`）。`option_fields()` 返回的 `OptionField` 同时驱动配置默认值、校验和面板表单。
+2. 实现该角色在管线中的方法（`transcribe`、`chat`、`synth`，或 `baseline_cursor`/`poll`），以及不会抛异常的 `health()`（通常用 `self._get_json()` 探测，再用 `self._health()` 构造结果）；需要远端面板时实现 `remote_state()`，需要动作/设置时实现 `remote_action()`/`remote_update()`。下游错误统一转换为 `AdapterError`，HTTP 细节优先复用 `self._request()`、`self._get_json()`、`self._get_bytes()` 和 `self._timeout()`。
+3. 在 `adapters/__init__.py` 的 `KINDS[role][kind]` 中注册类，并添加用假适配器替换 `manager._adapters` 的单元测试；`/api/adapters` 和配置校验会立即识别新类。更新 `ROLE_META` 只影响默认 kind，对新 kind 非必需；新角色的增加还需要扩展管线阶段与 UI，不在本节的范围内。
+
+下面的 TTS 扩展示例把接口改为 `/api/synthesize`，并新增 speaker 选项：
+
+```python
+from .base import AdapterError, BaseAdapter, OptionField, TTSResult
+
+class PiperTTSAdapter(BaseAdapter):
+    role = "tts"
+    kind = "piper"
+    label = "Piper HTTP TTS"
+    description = "Local Piper synthesis service returning WAV."
+    default_base_url = "http://127.0.0.1:50050"
+
+    @classmethod
+    def option_fields(cls):
+        return [
+            OptionField("speaker", "Speaker", "text", "default"),
+            OptionField("timeout_seconds", "Timeout (s)", "number", 60.0, min=5.0, max=300.0),
+        ]
+
+    async def synth(self, text: str) -> TTSResult:
+        response = await self._request(
+            "POST", "/api/synthesize",
+            json={"text": text, "speaker": self.options.get("speaker")},
+            timeout=self._timeout(60.0),
+        )
+        if not response.content.startswith(b"RIFF"):
+            raise AdapterError("Piper did not return WAV audio")
+        return TTSResult(audio=response.content)
+
+# adapters/__init__.py: KINDS["tts"]["piper"] = PiperTTSAdapter
+```
+
+## 新协议与扩展实例
+
+- **同协议、新服务**：绝大多数本地服务都提供 JSON/二进制 HTTP。像上面的 TTS 适配器一样实现角色方法即可，不需要改管线。如果协议只是认证方式或端点路径不同，继承已有适配器（如 `OpenAIASRAdapter`）并覆盖选项、base URL 和端点路径通常更省事。
+- **新增轮询型唤醒源**：实现 `supports_watch = True` 以及返回 `PollResult` 的 `baseline_cursor()`/`poll()`；适配器负责把上游事件转换成 `WakeRecording`。非轮询来源（例如直接推送 Webhook）不能只靠现有监听器，需要新增一个经由 API 鉴权中间件的路由，在回调时调用 `manager.submit_audio(...)`。
+- **流式/二进制协议**：把解码和校验放在适配器内部，向上仍返回 `ASRResult`、`LLMResult` 或 `TTSResult`。若需要自定义连接而非 `httpx.AsyncClient`，覆盖 `client()` 相关用法并在 `aclose()` 中释放资源；保留 `AdapterError` 和 `health()` 永不抛异常的约定。
+- **新增角色**（不是新 kind）需要同时改 `ROLE_ORDER`、`ROLE_META`、KINDS、管线阶段、配置和面板，并考虑运行记录字段；当前设计只把四个角色视为固定骨架。
+
+## 已知边界
+
+运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。

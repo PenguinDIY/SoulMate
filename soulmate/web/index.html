@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SoulMate · 语音对话中枢</title>
+  <meta name="description" content="SoulMate — 把 KWS、ASR、Animus、CosyVoice 串成一条语音对话链路。">
+  <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="/static/logo.svg" alt="" class="brand-mark">
+        <div class="brand-copy">
+          <strong>SoulMate</strong>
+          <span>语音对话中枢</span>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="主导航">
+        <button class="nav-btn is-active" data-view="overview">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>
+          <span>总览</span>
+        </button>
+        <button class="nav-btn" data-view="studio">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg>
+          <span>语音实验</span>
+        </button>
+        <button class="nav-btn" data-view="modules">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+          <span>模块管理</span>
+        </button>
+        <button class="nav-btn" data-view="runs">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
+          <span>运行记录</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="sidebar-note">
+          <span class="eyebrow">四个独立项目 · 一条语音链路</span>
+          <p>KWS → ASR → Animus → CosyVoice</p>
+        </div>
+        <div class="sidebar-actions">
+          <button class="text-btn" id="sidebar-token-btn" type="button">访问令牌</button>
+          <a class="text-btn" href="https://github.com/PenguinDIY/SoulMate" target="_blank" rel="noreferrer">GitHub ↗</a>
+        </div>
+        <span class="version" id="sidebar-version">v0.1.0</span>
+      </div>
+    </aside>
+
+    <main class="main" id="main">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">总览</h1>
+          <p id="page-subtitle">你的四个语音模块，正在一条链路上呼吸。</p>
+        </div>
+        <div class="top-status" id="top-status" aria-live="polite">
+          <span class="status-dot"></span><span>连接中…</span>
+        </div>
+      </header>
+
+      <section class="view is-active" id="view-overview" data-view-panel="overview">
+        <div id="overview-content" class="overview-content"></div>
+      </section>
+
+      <section class="view" id="view-studio" data-view-panel="studio">
+        <div class="studio-grid">
+          <div class="card studio-input-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">VOICE IN</span>
+                <h2>说一句话</h2>
+              </div>
+              <span class="tiny-badge" id="studio-watch-badge">监听状态</span>
+            </div>
+
+            <div class="mic-stage">
+              <button id="mic-button" class="mic-orb" type="button" aria-label="开始录音" aria-pressed="false">
+                <span class="mic-ring"></span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg>
+              </button>
+              <div class="mic-readout">
+                <strong id="mic-label">点击开始说话</strong>
+                <span id="mic-status">语音由面板录制为 16 kHz WAV，再交给管线。</span>
+                <span class="mic-timer" id="mic-timer">00:00</span>
+              </div>
+            </div>
+
+            <div class="studio-tools">
+              <label class="file-btn" for="audio-upload">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg>
+                上传音频
+                <input id="audio-upload" type="file" accept="audio/*" hidden>
+              </label>
+              <label class="switch-row">
+                <input id="autoplay-toggle" type="checkbox">
+                <span class="switch-ui"></span>
+                <span>自动播放回复</span>
+              </label>
+            </div>
+
+            <div class="divider"><span>或直接打字</span></div>
+
+            <form id="text-form" class="text-form">
+              <label class="sr-only" for="text-input">输入文字</label>
+              <textarea id="text-input" rows="3" placeholder="也可以在这里输入一句话，测试 Animus 与 CosyVoice…" maxlength="8000"></textarea>
+              <button class="btn btn-primary" type="submit">发送并合成语音</button>
+            </form>
+            <p class="hint">唤醒词由 KWS 捕获后，SoulMate 会自动把录音送进同一条管线；浏览器可能需要一次点击才允许自动播放。</p>
+          </div>
+
+          <div class="card studio-output-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">CONVERSATION</span>
+                <h2>正在发生什么</h2>
+              </div>
+              <span class="tiny-badge" id="studio-run-badge">等待输入</span>
+            </div>
+            <div id="studio-run-empty" class="empty-state">
+              <div class="empty-orb"></div>
+              <p>点击麦克风、上传音频，或者直接发一句话。<br>KWS 唤醒后触发的对话也会出现在这里。</p>
+            </div>
+            <div id="studio-run" hidden></div>
+          </div>
+        </div>
+
+        <div class="card studio-recent">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">RECENT</span>
+              <h2>最近一次对话</h2>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="studio-refresh-runs" type="button">刷新</button>
+          </div>
+          <div id="studio-recent-list" class="run-list compact"></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-modules" data-view-panel="modules">
+        <div class="section-heading">
+          <div>
+            <span class="eyebrow">MODULES</span>
+            <h2>统一管理四个模块</h2>
+            <p>每个模块都可以换适配器、改连接地址、调管线参数。保存后热切换，不需要重启 SoulMate。</p>
+          </div>
+        </div>
+        <div class="module-tabs" id="module-tabs" role="tablist" aria-label="模块"></div>
+        <div class="module-layout">
+          <div class="card" id="module-form-wrap"></div>
+          <div class="card remote-card" id="remote-panel"></div>
+        </div>
+        <div class="card pipeline-panel" id="pipeline-panel"></div>
+      </section>
+
+      <section class="view" id="view-runs" data-view-panel="runs">
+        <div class="section-heading">
+          <div>
+            <span class="eyebrow">RUNS</span>
+            <h2>每一次语音的来龙去脉</h2>
+            <p>输入、转写、回复、合成音频与每一阶段的耗时都保存在本地。</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="refresh-runs" type="button">刷新记录</button>
+        </div>
+        <div id="runs-summary" class="summary-row"></div>
+        <div id="runs-list" class="run-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="token-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="token-title">
+      <span class="eyebrow">ACCESS</span>
+      <h2 id="token-title">需要访问令牌</h2>
+      <p id="token-message">这个 SoulMate 实例设置了 <code>SOULMATE_ACCESS_TOKEN</code>。令牌只保存在当前浏览器。</p>
+      <form id="token-form">
+        <label class="sr-only" for="token-input">访问令牌</label>
+        <input id="token-input" type="password" autocomplete="off" placeholder="输入访问令牌">
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="token-cancel">取消</button>
+          <button type="submit" class="btn btn-primary">保存并连接</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

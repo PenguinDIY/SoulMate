@@ -1,0 +1,648 @@
+"""Run orchestration, KWS watching, persistence and pipeline execution."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import logging
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from .adapters import ROLE_ORDER, create_adapter
+from .adapters.base import BaseAdapter, _short
+from .audio import audio_extension, clean_for_speech, strip_wake_prefix, wav_duration
+from .config import SettingsStore
+
+logger = logging.getLogger("soulmate.pipeline")
+
+STAGE_KEYS = ("input", "asr", "llm", "tts")
+TERMINAL_STATUSES = ("succeeded", "failed")
+
+
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _stage(key: str, status: str = "pending", detail: str = "") -> dict[str, Any]:
+    return {
+        "key": key,
+        "status": status,
+        "detail": detail,
+        "started_at": None,
+        "finished_at": None,
+        "error": None,
+    }
+
+
+def _error_text(exc: BaseException) -> str:
+    return _short(str(exc) or type(exc).__name__, 500)
+
+
+def _result_field(result: Any, name: str, default: Any = None) -> Any:
+    """Read a field from an adapter result, tolerating mapping-shaped test doubles."""
+    if isinstance(result, dict):
+        return result.get(name, default)
+    return getattr(result, name, default)
+
+
+class _StageFailure(Exception):
+    """A pipeline failure that should be attributed to a particular stage."""
+
+    __slots__ = ("stage", "message")
+
+    def __init__(self, stage: str, message: str) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.message = message
+
+
+class PipelineManager:
+    """Owns adapters, run history, the pipeline queue and the KWS watcher."""
+
+    def __init__(self, store: SettingsStore) -> None:
+        self.store = store
+        self.data_dir = store.data_dir
+        self.runs_dir = self.data_dir / "runs"
+        self.audio_dir = self.data_dir / "audio"
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self.audio_dir.mkdir(parents=True, exist_ok=True)
+        self._config = store.config
+        self._adapters: dict[str, BaseAdapter] = {
+            role: create_adapter(role, self._config["modules"][role]) for role in ROLE_ORDER
+        }
+        self._run_lock = asyncio.Lock()
+        self._adapters_closed = False
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._watcher_task: asyncio.Task[Any] | None = None
+        self._shutdown = False
+        self._watcher_state = self._watcher_defaults("disabled")
+        self._runs: dict[str, dict[str, Any]] = {}
+        self._load_runs()
+
+    @staticmethod
+    def _watcher_defaults(state: str) -> dict[str, Any]:
+        return {
+            "state": state,
+            "cursor": None,
+            "last_poll_at": None,
+            "last_event_at": None,
+            "last_error": None,
+            "triggered": 0,
+        }
+
+    def _load_runs(self) -> None:
+        for path in sorted(
+            self.runs_dir.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True
+        ):
+            try:
+                run = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                logger.warning("Skipping unreadable run file: %s", path)
+                continue
+            if not isinstance(run, dict) or not run.get("id"):
+                continue
+            if run.get("status") in ("queued", "running"):
+                run["status"] = "failed"
+                run["error"] = "The service restarted before this run completed."
+                run["finished_at"] = _now()
+                self._mark_active_stage_failed(run, run["error"])
+                self._save_run(run)
+            self._runs[run["id"]] = run
+        self._prune_runs()
+
+    def _save_run(self, run: dict[str, Any]) -> None:
+        path = self.runs_dir / f"{run['id']}.json"
+        temp = path.with_suffix(".json.tmp")
+        temp.write_text(
+            json.dumps(run, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        temp.replace(path)
+
+    def _audio_path(self, name: str) -> Path:
+        return self.audio_dir / Path(str(name)).name
+
+    def _remove_run_files(self, run: dict[str, Any]) -> None:
+        names = [run.get("output_file"), (run.get("input") or {}).get("file")]
+        for name in names:
+            if name:
+                self._audio_path(str(name)).unlink(missing_ok=True)
+        (self.runs_dir / f"{run.get('id')}.json").unlink(missing_ok=True)
+
+    def _prune_runs(self) -> None:
+        retain = int(self._config["pipeline"].get("retain_runs", 100))
+        while len(self._runs) > retain:
+            candidates = [
+                run for run in self._runs.values() if run.get("status") in TERMINAL_STATUSES
+            ]
+            if not candidates:
+                break
+            oldest = min(candidates, key=lambda item: item.get("created_at") or "")
+            self._remove_run_files(oldest)
+            self._runs.pop(oldest["id"], None)
+
+    def adapter(self, role: str) -> BaseAdapter:
+        return self._adapters[role]
+
+    def public_run(self, run: dict[str, Any]) -> dict[str, Any]:
+        data = copy.deepcopy(run)
+        input_data = data.get("input")
+        if isinstance(input_data, dict):
+            input_data.pop("file", None)
+        data.pop("output_file", None)
+        return data
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        run = self._runs.get(run_id)
+        return self.public_run(run) if run else None
+
+    def list_runs(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        ordered = sorted(
+            self._runs.values(), key=lambda item: item.get("created_at") or "", reverse=True
+        )
+        return [self.public_run(run) for run in ordered[offset : offset + limit]]
+
+    def summary(self) -> dict[str, Any]:
+        active = [run for run in self._runs.values() if run.get("status") in ("queued", "running")]
+        return {
+            "total": len(self._runs),
+            "active": len(active),
+            "succeeded": sum(1 for run in self._runs.values() if run.get("status") == "succeeded"),
+            "failed": sum(1 for run in self._runs.values() if run.get("status") == "failed"),
+        }
+
+    def output_path(self, run_id: str) -> Path | None:
+        run = self._runs.get(run_id)
+        name = run.get("output_file") if run else None
+        return self._audio_path(str(name)) if name else None
+
+    def input_path(self, run_id: str) -> Path | None:
+        run = self._runs.get(run_id)
+        name = (run.get("input") or {}).get("file") if run else None
+        return self._audio_path(str(name)) if name else None
+
+    def input_media_type(self, run_id: str) -> str:
+        run = self._runs.get(run_id)
+        value = (run.get("input") or {}).get("content_type") if run else None
+        return str(value or "application/octet-stream")
+
+    async def apply_config(self, config: dict[str, Any]) -> None:
+        new_adapters = {
+            role: create_adapter(role, config["modules"][role]) for role in ROLE_ORDER
+        }
+        await self._stop_watcher()
+        async with self._run_lock:
+            old_adapters = self._adapters
+            self._config = config
+            self._adapters = new_adapters
+            self._adapters_closed = False
+            for adapter in old_adapters.values():
+                close = getattr(adapter, "aclose", None)
+                if not callable(close):
+                    continue
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Could not close a retired adapter")
+        self._prune_runs()
+        self._start_watcher()
+
+    async def start(self) -> None:
+        await self._stop_watcher()
+        was_shutdown = self._shutdown
+        self._shutdown = False
+        if was_shutdown and self._adapters_closed:
+            self._adapters = {
+                role: create_adapter(role, self._config["modules"][role]) for role in ROLE_ORDER
+            }
+            self._adapters_closed = False
+        self._start_watcher()
+
+    async def stop(self) -> None:
+        self._shutdown = True
+        await self._stop_watcher()
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for adapter in self._adapters.values():
+            close = getattr(adapter, "aclose", None)
+            if not callable(close):
+                continue
+            try:
+                await close()
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not close an adapter during shutdown")
+        self._adapters_closed = True
+
+    def watcher_status(self) -> dict[str, Any]:
+        return copy.deepcopy(self._watcher_state)
+
+    async def _stop_watcher(self) -> None:
+        task = self._watcher_task
+        self._watcher_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001
+                logger.exception("KWS watcher stopped with an error")
+        self._watcher_state = self._watcher_defaults("stopped" if self._shutdown else "disabled")
+
+    def _start_watcher(self) -> None:
+        if self._shutdown:
+            return
+        wake = (self._config.get("modules") or {}).get("wake") or {}
+        adapter = self._adapters.get("wake")
+        if adapter is None or not wake.get("enabled") or not getattr(adapter, "supports_watch", False):
+            self._watcher_state = self._watcher_defaults("disabled")
+            return
+        self._watcher_state = self._watcher_defaults("starting")
+        self._watcher_task = asyncio.create_task(
+            self._watch_loop(adapter), name="soulmate-kws-watch"
+        )
+
+    async def _watch_loop(self, adapter: BaseAdapter) -> None:
+        cursor: int | None = None
+        while True:
+            try:
+                if cursor is None:
+                    cursor = await adapter.baseline_cursor()
+                result = await adapter.poll(cursor)
+                cursor = result.cursor
+                self._watcher_state["cursor"] = cursor
+                self._watcher_state["last_poll_at"] = _now()
+                self._watcher_state["state"] = "watching"
+                errors = result.errors or []
+                self._watcher_state["last_error"] = (
+                    _short("; ".join(errors), 500) if errors else None
+                )
+                interval = float(adapter.options.get("poll_interval") or 1.2)
+                for recording in result.recordings:
+                    self._watcher_state["last_event_at"] = _now()
+                    self._watcher_state["triggered"] = int(
+                        self._watcher_state.get("triggered") or 0
+                    ) + 1
+                    try:
+                        self.submit_audio(
+                            recording.audio,
+                            recording.filename,
+                            recording.content_type,
+                            "kws",
+                            recording=recording.metadata,
+                            detail=f"KWS recording {recording.id}",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception("Could not enqueue a KWS recording")
+                        self._watcher_state["last_error"] = _error_text(exc)
+                await asyncio.sleep(max(0.2, interval))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._watcher_state["state"] = "error"
+                self._watcher_state["last_error"] = _error_text(exc)
+                self._watcher_state["last_poll_at"] = _now()
+                logger.warning("KWS watcher error: %s", exc)
+                await asyncio.sleep(2.0 if cursor is None else 1.0)
+
+    async def module_health(self) -> list[dict[str, Any]]:
+        async def one(role: str) -> dict[str, Any]:
+            cfg = self._config["modules"][role]
+            adapter = self._adapters[role]
+            base = {
+                "role": role,
+                "kind": adapter.kind,
+                "label": adapter.label,
+                "enabled": bool(cfg.get("enabled")),
+            }
+            if not cfg.get("enabled"):
+                return {
+                    **base,
+                    "ok": False,
+                    "status": "disabled",
+                    "detail": "Module is disabled",
+                    "info": {},
+                    "latency_ms": None,
+                }
+            try:
+                health = await adapter.health()
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    **base,
+                    "ok": False,
+                    "status": "offline",
+                    "detail": _error_text(exc),
+                    "info": {},
+                    "latency_ms": None,
+                }
+            return {**base, **health.as_dict()}
+
+        return await asyncio.gather(*(one(role) for role in ROLE_ORDER))
+
+    async def test_module(self, role: str) -> dict[str, Any]:
+        adapter = self._adapters[role]
+        health = await adapter.health()
+        return {
+            "role": role,
+            "kind": adapter.kind,
+            "label": adapter.label,
+            "base_url": adapter.base_url,
+            **health.as_dict(),
+        }
+
+    @staticmethod
+    def _new_run_id() -> str:
+        return datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
+
+    def _spawn_run(self, run_id: str) -> None:
+        task = asyncio.create_task(self._execute(run_id), name=f"run-{run_id}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def submit_audio(
+        self,
+        audio: bytes,
+        filename: str,
+        content_type: str,
+        origin: str,
+        *,
+        recording: dict[str, Any] | None = None,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        if not audio:
+            raise ValueError("Audio is empty")
+        pipeline = self._config["pipeline"]
+        limit = int(pipeline["max_audio_mb"]) * 1024 * 1024
+        if len(audio) > limit:
+            raise ValueError(f"Audio is too large (limit {pipeline['max_audio_mb']} MB)")
+        extension = audio_extension(filename, content_type)
+        run_id = self._new_run_id()
+        input_file = f"{run_id}.input{extension}"
+        self._audio_path(input_file).write_bytes(audio)
+        duration = wav_duration(audio)
+        now = _now()
+        input_stage = _stage("input", "done", detail or "Audio input")
+        input_stage["started_at"] = now
+        input_stage["finished_at"] = now
+        run = {
+            "id": run_id,
+            "origin": origin,
+            "status": "queued",
+            "created_at": now,
+            "started_at": None,
+            "finished_at": None,
+            "input": {
+                "type": "audio",
+                "file": input_file,
+                "filename": filename,
+                "content_type": content_type,
+                "duration_s": round(duration, 2) if duration is not None else None,
+                "size_bytes": len(audio),
+                "audio_url": f"/api/runs/{run_id}/input",
+                "recording": recording or {},
+            },
+            "transcript_raw": "",
+            "transcript": "",
+            "reply": "",
+            "partial_reply": "",
+            "reply_for_speech": "",
+            "stages": [input_stage, _stage("asr"), _stage("llm"), _stage("tts")],
+            "model": "",
+            "provider": "",
+            "session_id": "",
+            "usage": {},
+            "error": None,
+            "output_file": None,
+            "output_audio_url": None,
+        }
+        self._runs[run_id] = run
+        self._save_run(run)
+        self._spawn_run(run_id)
+        return self.public_run(run)
+
+    def submit_text(self, text: str) -> dict[str, Any]:
+        value = str(text or "").strip()
+        if not value:
+            raise ValueError("Text is empty")
+        max_chars = int(self._config["pipeline"]["max_text_chars"])
+        if len(value) > max_chars:
+            raise ValueError(f"Text is too long (limit {max_chars} characters)")
+        run_id = self._new_run_id()
+        now = _now()
+        input_stage = _stage("input", "done", "Text input")
+        input_stage["started_at"] = now
+        input_stage["finished_at"] = now
+        run = {
+            "id": run_id,
+            "origin": "panel_text",
+            "status": "queued",
+            "created_at": now,
+            "started_at": None,
+            "finished_at": None,
+            "input": {"type": "text", "text": value},
+            "transcript_raw": value,
+            "transcript": value,
+            "reply": "",
+            "partial_reply": "",
+            "reply_for_speech": "",
+            "stages": [
+                input_stage,
+                _stage("asr", "skipped", "Skipped for text input"),
+                _stage("llm"),
+                _stage("tts"),
+            ],
+            "model": "",
+            "provider": "",
+            "session_id": "",
+            "usage": {},
+            "error": None,
+            "output_file": None,
+            "output_audio_url": None,
+        }
+        self._runs[run_id] = run
+        self._save_run(run)
+        self._spawn_run(run_id)
+        return self.public_run(run)
+
+    @staticmethod
+    def _find_stage(run: dict[str, Any], key: str) -> dict[str, Any] | None:
+        for stage in run.get("stages") or []:
+            if stage.get("key") == key:
+                return stage
+        return None
+
+    def _start_stage(self, run: dict[str, Any], key: str) -> None:
+        stage = self._find_stage(run, key)
+        if stage is not None:
+            stage["status"] = "running"
+            stage["started_at"] = _now()
+            stage["finished_at"] = None
+            stage["error"] = None
+        self._save_run(run)
+
+    def _finish_stage(self, run: dict[str, Any], key: str, detail: str = "") -> None:
+        stage = self._find_stage(run, key)
+        if stage is not None:
+            stage["status"] = "done"
+            stage["finished_at"] = _now()
+            stage["detail"] = detail
+        self._save_run(run)
+
+    def _mark_active_stage_failed(self, run: dict[str, Any], message: str) -> None:
+        stages = run.get("stages") or []
+        stage = next((item for item in stages if item.get("status") == "running"), None)
+        if stage is None:
+            stage = next((item for item in stages if item.get("status") == "pending"), None)
+        if stage is not None:
+            if not stage.get("started_at"):
+                stage["started_at"] = _now()
+            stage["status"] = "failed"
+            stage["error"] = message
+            stage["finished_at"] = _now()
+
+    def _fail_run(self, run: dict[str, Any], key: str | None, message: str) -> None:
+        if key:
+            stage = self._find_stage(run, key)
+            if stage is not None:
+                if not stage.get("started_at"):
+                    stage["started_at"] = _now()
+                stage["status"] = "failed"
+                stage["error"] = message
+                stage["finished_at"] = _now()
+        else:
+            self._mark_active_stage_failed(run, message)
+        run["status"] = "failed"
+        run["error"] = message
+        run["finished_at"] = _now()
+        if not run.get("started_at"):
+            run["started_at"] = run["finished_at"]
+        self._save_run(run)
+
+    async def _execute(self, run_id: str) -> None:
+        run = self._runs.get(run_id)
+        if run is None:
+            return
+        try:
+            async with self._run_lock:
+                await self._execute_inner(run)
+        except _StageFailure as exc:
+            self._fail_run(run, exc.stage, exc.message)
+        except asyncio.CancelledError:
+            if run.get("status") not in TERMINAL_STATUSES:
+                message = "The run was cancelled."
+                self._mark_active_stage_failed(run, message)
+                run["status"] = "failed"
+                run["error"] = message
+                run["finished_at"] = _now()
+                if not run.get("started_at"):
+                    run["started_at"] = run["finished_at"]
+                self._save_run(run)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Run %s failed unexpectedly", run_id)
+            self._fail_run(run, None, _error_text(exc))
+        finally:
+            self._prune_runs()
+
+    async def _execute_inner(self, run: dict[str, Any]) -> None:
+        run["status"] = "running"
+        run["started_at"] = _now()
+        self._save_run(run)
+        modules = self._config["modules"]
+        adapters = self._adapters
+        transcript = str(run.get("transcript") or "")
+        if run.get("origin") != "panel_text":
+            self._start_stage(run, "asr")
+            if not modules["asr"].get("enabled"):
+                raise _StageFailure("asr", "ASR module is disabled")
+            source = self.input_path(run["id"])
+            if source is None or not source.is_file():
+                raise _StageFailure("asr", "Input audio file is missing")
+            input_data = run.get("input") or {}
+            try:
+                audio = source.read_bytes()
+            except OSError as exc:
+                raise _StageFailure("asr", _error_text(exc)) from exc
+            try:
+                result = await adapters["asr"].transcribe(
+                    audio,
+                    str(input_data.get("filename") or source.name),
+                    str(input_data.get("content_type") or "audio/wav"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise _StageFailure("asr", _error_text(exc)) from exc
+            raw = str(_result_field(result, "text", "") or "").strip()
+            run["transcript_raw"] = raw
+            wake = modules.get("wake") or {}
+            wake_options = wake.get("options") or {}
+            if wake_options.get("strip_wake_word"):
+                transcript = strip_wake_prefix(raw, wake_options.get("wake_words") or [])
+            else:
+                transcript = raw
+            transcript = transcript.strip()
+            run["transcript"] = transcript
+            if not transcript:
+                raise _StageFailure("asr", "ASR returned an empty transcript")
+            language = str(_result_field(result, "language", "") or "")
+            self._finish_stage(run, "asr", f"ASR · {language}" if language else "ASR")
+        elif not transcript.strip():
+            raise _StageFailure("llm", "Text input is empty")
+
+        self._start_stage(run, "llm")
+        if not modules["llm"].get("enabled"):
+            raise _StageFailure("llm", "LLM module is disabled")
+
+        def on_delta(text: str) -> None:
+            run["partial_reply"] = str(run.get("partial_reply") or "") + str(text)
+
+        try:
+            result = await adapters["llm"].chat(transcript, on_delta=on_delta)
+        except Exception as exc:  # noqa: BLE001
+            raise _StageFailure("llm", _error_text(exc)) from exc
+        reply = str(_result_field(result, "content", "") or "").strip()
+        if not reply:
+            raise _StageFailure("llm", "LLM returned an empty reply")
+        run["reply"] = reply
+        run["partial_reply"] = reply
+        run["model"] = str(_result_field(result, "model", "") or "")
+        run["provider"] = str(_result_field(result, "provider", "") or "")
+        run["session_id"] = str(_result_field(result, "session_id", "") or "")
+        usage = _result_field(result, "usage", {}) or {}
+        run["usage"] = usage if isinstance(usage, dict) else {}
+        self._finish_stage(run, "llm", run["model"] or "LLM")
+
+        self._start_stage(run, "tts")
+        if not modules["tts"].get("enabled"):
+            raise _StageFailure("tts", "TTS module is disabled")
+        pipeline = self._config["pipeline"]
+        speech_text = clean_for_speech(reply) if pipeline.get("clean_tts_text") else reply
+        if not speech_text:
+            speech_text = reply
+        run["reply_for_speech"] = speech_text
+        try:
+            result = await adapters["tts"].synth(speech_text)
+        except Exception as exc:  # noqa: BLE001
+            raise _StageFailure("tts", _error_text(exc)) from exc
+        audio = _result_field(result, "audio", b"")
+        if not isinstance(audio, (bytes, bytearray)) or not audio:
+            raise _StageFailure("tts", "TTS returned empty audio")
+        output_file = f"{run['id']}.output.wav"
+        try:
+            self._audio_path(output_file).write_bytes(bytes(audio))
+        except OSError as exc:
+            raise _StageFailure("tts", _error_text(exc)) from exc
+        run["output_file"] = output_file
+        run["output_audio_url"] = f"/api/runs/{run['id']}/audio"
+        self._finish_stage(run, "tts", "WAV")
+        run["status"] = "succeeded"
+        run["error"] = None
+        run["finished_at"] = _now()
+        self._save_run(run)
+
+

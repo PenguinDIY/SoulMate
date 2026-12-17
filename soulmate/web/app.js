@@ -1,0 +1,1053 @@
+(() => {
+  'use strict';
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+  const ROLES = ['wake', 'asr', 'llm', 'tts'];
+  const ROLE_SHORT = { wake: 'KWS', asr: 'ASR', llm: 'Animus', tts: 'CosyVoice' };
+  const STAGE_LABEL = { input: '语音输入', asr: 'ASR 转写', llm: '大模型对话', tts: '语音合成' };
+  const ORIGIN_LABEL = { kws: 'KWS 唤醒', panel_audio: '面板语音', panel_text: '文本' };
+  const TERMINAL = ['succeeded', 'failed'];
+  const STATE_LABEL = {
+    ready: '在线', ok: '在线', local: '本地', loading: '加载中', disabled: '已停用',
+    offline: '离线', error: '异常', watching: '监听中', starting: '启动中',
+    queued: '排队中', running: '进行中', succeeded: '已完成', failed: '失败', skipped: '已跳过'
+  };
+  const VIEW_META = {
+    overview: ['总览', '你的四个语音模块，正在一条链路上呼吸。'],
+    studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过四个模块。'],
+    modules: ['模块管理', '统一管理四个项目的连接、参数与远端设置。'],
+    runs: ['运行记录', '每一次语音的来龙去脉都保存在本地。']
+  };
+  const state = {
+    view: 'overview', config: null, adapters: null, server: null, status: null,
+    runs: [], runsSummary: null, selectedRole: 'wake', drafts: {}, remote: {},
+    remoteErrors: {}, activeRun: null, activeTimer: null, seenKws: new Set(),
+    seenRuns: new Set(), autoplayed: new Set(), mic: null, micTimer: null,
+    recording: false, micStart: 0, runsSignature: '', loaded: false, autoPlay: false
+  };
+  let toastTimer = null;
+  let pollingStarted = false;
+
+  function esc(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (ch) => (
+      { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+    ));
+  }
+
+  const clone = (value) => JSON.parse(JSON.stringify(value));
+
+  function lines(value) {
+    return esc(value).replace(/\n/g, '<br>');
+  }
+
+  function isTerminal(status) {
+    return TERMINAL.includes(status);
+  }
+
+  function formatTime(value) {
+    if (!value) return '—';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '—';
+    return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function stageDuration(stage) {
+    if (!stage || !stage.started_at || !stage.finished_at) return '';
+    const ms = new Date(stage.finished_at).getTime() - new Date(stage.started_at).getTime();
+    if (Number.isNaN(ms) || ms < 0) return '';
+    if (ms < 1000) return Math.round(ms) + ' ms';
+    return (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + ' s';
+  }
+
+  function token() {
+    return localStorage.getItem('soulmate_token') || '';
+  }
+
+  function authHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (token()) headers['X-SoulMate-Token'] = token();
+    return headers;
+  }
+
+  function toast(message, kind) {
+    const el = $('#toast');
+    el.textContent = message;
+    el.className = 'toast is-visible' + (kind === 'error' ? ' is-error' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('is-visible'), 4500);
+  }
+
+  function openTokenModal(message) {
+    $('#token-message').textContent = message || '这个 SoulMate 实例设置了访问令牌。';
+    $('#token-modal').hidden = false;
+    $('#token-input').value = token();
+    setTimeout(() => $('#token-input').focus(), 30);
+  }
+
+  function closeTokenModal() {
+    $('#token-modal').hidden = true;
+  }
+
+  async function request(path, options = {}) {
+    const headers = authHeaders(options.headers || {});
+    let body = options.body;
+    if (body && !(body instanceof FormData) && typeof body !== 'string') {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(body);
+    }
+    const response = await fetch(path, { ...options, headers, body });
+    if (response.status === 401) {
+      openTokenModal('这个 SoulMate 实例需要访问令牌。');
+      throw new Error('需要访问令牌');
+    }
+    const text = await response.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!response.ok) {
+      const detail = data && data.detail ? data.detail : (typeof data === 'string' ? data : response.statusText);
+      throw new Error(detail || `请求失败 (${response.status})`);
+    }
+    return data;
+  }
+
+  function roleMeta(role) {
+    return state.adapters ? state.adapters.find((item) => item.role === role) : null;
+  }
+
+  function kindMeta(role, kind) {
+    const meta = roleMeta(role);
+    return meta ? meta.kinds.find((item) => item.kind === kind) : null;
+  }
+
+  function defaultOptions(meta) {
+    const options = {};
+    if (meta) {
+      meta.option_fields.forEach((field) => { options[field.key] = clone(field.default); });
+    }
+    return options;
+  }
+
+  function healthFor(role) {
+    return state.status && state.status.modules ? state.status.modules.find((item) => item.role === role) : null;
+  }
+
+  function healthDot(item) {
+    if (!item || item.status === 'disabled') return '';
+    if (item.ok) return 'is-ok';
+    return item.status === 'loading' ? 'is-warn' : 'is-err';
+  }
+
+  function healthText(item) {
+    if (!item) return '等待检测';
+    if (!item.enabled) return '已停用';
+    if (item.ok) return STATE_LABEL[item.status] || '在线';
+    return STATE_LABEL[item.status] || '离线';
+  }
+
+  function initDraft(role) {
+    const module = state.config && state.config.modules ? state.config.modules[role] : null;
+    if (!module) return;
+    state.drafts[role] = {
+      kind: module.kind,
+      enabled: module.enabled,
+      base_url: module.base_url,
+      options: clone(module.options || {}),
+      api_key: '',
+      clear_api_key: false,
+      has_api_key: module.has_api_key,
+      api_key_preview: module.api_key_preview
+    };
+  }
+
+  function initDrafts() {
+    ROLES.forEach(initDraft);
+  }
+
+  function setVersion() {
+    const version = state.server && state.server.version ? state.server.version : '0.1.0';
+    $('#sidebar-version').textContent = 'v' + version;
+  }
+
+  function showBootError(message) {
+    $('#top-status').innerHTML = '<span class="status-dot is-err"></span><span>无法连接 SoulMate</span>';
+    $('#overview-content').innerHTML = `<div class="card"><div class="empty-state"><div class="empty-orb"></div><h3>还没有连上 SoulMate</h3><p>${esc(message)}</p><button class="btn btn-primary" data-retry-boot>重试</button></div></div>`;
+  }
+
+  function updateTopStatus() {
+    const modules = (state.status && state.status.modules) || [];
+    const active = modules.filter((item) => item.enabled);
+    const ok = active.filter((item) => item.ok).length;
+    const dot = $('#top-status .status-dot');
+    const label = $('#top-status span:last-child');
+    if (!dot || !label) return;
+    dot.className = 'status-dot ' + (active.length && ok === active.length ? 'is-ok' : (ok > 0 ? 'is-warn' : 'is-err'));
+    label.textContent = !active.length ? '没有启用的模块' : (ok === active.length ? `SoulMate 在线 · ${ok}/${active.length} 模块就绪` : `部分模块离线 · ${ok}/${active.length} 就绪`);
+  }
+
+  function updateStudioWatch() {
+    const badge = $('#studio-watch-badge');
+    if (!badge) return;
+    const watcher = state.status && state.status.watcher ? state.status.watcher : {};
+    const name = watcher.state || 'disabled';
+    badge.textContent = name === 'watching' ? 'KWS 监听中' : (name === 'error' ? 'KWS 异常' : (name === 'starting' ? 'KWS 启动中' : 'KWS 未监听'));
+  }
+
+  function updateModuleDots() {
+    $$('.module-tab').forEach((tab) => {
+      const dot = tab.querySelector('.status-dot');
+      if (!dot) return;
+      dot.className = 'status-dot ' + healthDot(healthFor(tab.dataset.moduleTab));
+    });
+  }
+
+  async function boot() {
+    try {
+      const configData = await request('/api/config');
+      state.config = configData.config;
+      state.server = configData.server;
+      const adaptersData = await request('/api/adapters');
+      const statusData = await request('/api/status');
+      const runsData = await request('/api/runs?limit=50');
+      state.adapters = adaptersData.roles || [];
+      state.status = statusData;
+      state.runs = runsData.runs || [];
+      state.runsSummary = runsData.summary || null;
+      state.seenKws = new Set(state.runs.filter((run) => run.origin === 'kws').map((run) => run.id));
+      state.seenRuns = new Set(state.runs.map((run) => run.id));
+      initDrafts();
+      setVersion();
+      updateTopStatus();
+      updateStudioWatch();
+      closeTokenModal();
+      state.loaded = true;
+      navigate(state.view || 'overview');
+      startPolling();
+    } catch (err) {
+      if (err.message !== '需要访问令牌') showBootError(err.message || '无法连接');
+    }
+  }
+
+  function startPolling() {
+    if (pollingStarted) return;
+    pollingStarted = true;
+    setInterval(refreshStatus, 5000);
+    setInterval(pollRuns, 3000);
+  }
+
+  async function refreshStatus() {
+    if (!state.loaded) return;
+    try {
+      state.status = await request('/api/status');
+      updateTopStatus();
+      updateStudioWatch();
+      updateModuleDots();
+      if (state.view === 'overview') renderOverview();
+    } catch (err) {
+      /* keep the last known status */
+    }
+  }
+
+  function navigate(view) {
+    state.view = VIEW_META[view] ? view : 'overview';
+    $$('.nav-btn').forEach((btn) => btn.classList.toggle('is-active', btn.dataset.view === state.view));
+    $$('[data-view-panel]').forEach((panel) => panel.classList.toggle('is-active', panel.dataset.viewPanel === state.view));
+    const meta = VIEW_META[state.view];
+    $('#page-title').textContent = meta[0];
+    $('#page-subtitle').textContent = meta[1];
+    if (state.view === 'overview') renderOverview();
+    if (state.view === 'studio') {
+      renderStudioRecent();
+      updateStudioWatch();
+    }
+    if (state.view === 'modules') {
+      renderModuleTabs();
+      renderModuleForm();
+      renderPipelinePanel();
+      loadRemote(state.selectedRole);
+    }
+    if (state.view === 'runs') renderRuns();
+  }
+
+  async function pollRuns() {
+    if (!state.loaded) return;
+    try {
+      const data = await request('/api/runs?limit=50');
+      const newKws = (data.runs || []).filter((run) => run.origin === 'kws' && !state.seenKws.has(run.id));
+      state.runs = data.runs || [];
+      state.runsSummary = data.summary || null;
+      state.runs.forEach((run) => state.seenKws.add(run.id));
+      if (state.view === 'studio') {
+        renderStudioRecent();
+        if (newKws.length && (!state.activeRun || isTerminal(state.activeRun.status))) {
+          setActiveRun(newKws[0], true);
+        }
+      }
+      if (state.view === 'overview') renderOverview();
+      if (state.view === 'runs') {
+        const signature = state.runs.map((run) => `${run.id}:${run.status}`).join('|');
+        if (signature !== state.runsSignature) renderRuns();
+      }
+    } catch (err) {
+      /* the next poll will retry */
+    }
+  }
+
+  function runSummaryHtml(run) {
+    const transcript = run.transcript || (run.input && run.input.text) || run.transcript_raw || '';
+    const reply = run.reply || run.partial_reply || '';
+    const title = transcript ? transcript.slice(0, 38) : '等待转写…';
+    const replyHtml = reply ? `<div class="run-body"><div class="message-box reply"><span class="message-label">SoulMate</span><div class="reply-text">${lines(reply.slice(0, 180))}</div></div></div>` : '';
+    return `<div class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc(title)}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span></div>${replyHtml}</div>`;
+  }
+
+function pipelineHtml() {
+    const glyph = { wake: 'K', asr: 'A', llm: 'N', tts: 'C' };
+    return ROLES.map((role, index) => {
+      const item = healthFor(role);
+      const meta = roleMeta(role);
+      const kind = item ? item.kind : (state.config.modules[role] || {}).kind;
+      const label = meta ? meta.label : (ROLE_SHORT[role] || role);
+      const number = String(index + 1).padStart(2, '0');
+      const latency = item && item.latency_ms != null ? Math.round(item.latency_ms) + ' ms' : '';
+      return `<div class="pipe-step" role="button" tabindex="0" data-goto-role="${role}"><div class="pipe-top"><span class="pipe-icon">${glyph[role]}</span><span class="pipe-num">${number}</span></div><div class="pipe-name">${esc(ROLE_SHORT[role])}</div><div class="pipe-kind">${esc(kind || '')}</div><div class="pipe-foot"><span class="pipe-status"><span class="status-dot ${healthDot(item)}"></span>${esc(healthText(item))}</span><span>${esc(latency || label)}</span></div><span class="pipe-arrow">›</span></div>`;
+    }).join('');
+  }
+
+  function renderOverview() {
+    if (!state.loaded) return;
+    const watcher = (state.status && state.status.watcher) || {};
+    const summary = (state.status && state.status.summary) || state.runsSummary || { total: 0, active: 0, succeeded: 0, failed: 0 };
+    const watcherText = watcher.state === 'watching' ? '监听中' : ({ error: '异常', starting: '启动中', disabled: '未启用', stopped: '已停止' }[watcher.state] || '未监听');
+    const recent = state.runs.slice(0, 3).map(runSummaryHtml).join('') || '<div class="empty-state"><p>还没有对话记录。</p></div>';
+    $('#overview-content').innerHTML = `
+      <section class="hero"><div class="hero-inner"><span class="hero-kicker">● 四模块已接入 · 语音对话中枢</span><h2>把听见的，变成<em>回应</em>。</h2><p>KWS 负责听见，ASR 把语音变成文字，Animus 给出回应，CosyVoice 再把回应说给你听。四个项目保持独立，经 HTTP 边界连成一条链路。</p><div class="hero-actions"><button class="btn btn-primary" data-view="studio">开始对话</button><button class="btn btn-ghost" data-view="modules">管理四个模块</button></div></div></section>
+      <section class="card"><div class="card-head"><div><span class="eyebrow">PIPELINE</span><h2>一条链路，四次呼吸</h2></div><span class="tiny-badge">${Number(summary.total || 0)} 次运行</span></div><div class="pipeline-grid">${pipelineHtml()}</div></section>
+      <div class="stat-row"><div class="stat-card"><div class="stat-value">${Number(summary.total || 0)}</div><div class="stat-label">累计运行</div></div><div class="stat-card"><div class="stat-value">${Number(summary.succeeded || 0)}</div><div class="stat-label">已完成</div></div><div class="stat-card"><div class="stat-value">${Number(summary.failed || 0)}</div><div class="stat-label">失败</div></div><div class="stat-card"><div class="stat-value">${Number(summary.active || 0)}</div><div class="stat-label">进行中</div></div></div>`;
+    $('#overview-content').insertAdjacentHTML('beforeend', `<div class="overview-grid">
+        <section class="card"><div class="card-head"><div><span class="eyebrow">KWS WATCHER</span><h2>唤醒监听</h2></div><span class="tiny-badge">${esc(watcherText)}</span></div><div class="watcher-lines"><div><span>监听状态</span><strong>${esc(watcherText)}</strong></div><div><span>最近轮询</span><strong>${esc(formatTime(watcher.last_poll_at))}</strong></div><div><span>已触发对话</span><strong>${Number(watcher.triggered || 0)}</strong></div><div><span>最近错误</span><strong>${esc(watcher.last_error || '无')}</strong></div></div></section>
+        <section class="card"><div class="card-head"><div><span class="eyebrow">RECENT</span><h2>最近运行</h2></div><button class="btn btn-ghost btn-sm" data-view="runs">全部记录</button></div><div class="recent-block">${recent}</div></section>
+      </div>`);
+  }
+
+  function stageHtml(run, compact = false) {
+    const items = (run.stages || []).map((stage) => {
+      const detail = stage.error || stage.detail || '';
+      const time = stageDuration(stage);
+      return `<div class="stage-pill ${esc(stage.status)}" title="${esc(detail)}"><span class="stage-label">${esc(STAGE_LABEL[stage.key] || stage.key)}${time ? `<span class="stage-time">${esc(time)}</span>` : ''}</span><span class="stage-detail">${esc(detail)}</span></div>`;
+    }).join('');
+    return `<div class="stage-flow${compact ? ' compact' : ''}">${items}</div>`;
+  }
+
+  function runCardHtml(run) {
+    const transcript = run.transcript || run.transcript_raw || (run.input && run.input.text) || '';
+    const reply = run.reply || run.partial_reply || '';
+    const outputAudio = run.output_audio_url ? `<div class="run-audio"><span class="message-label">合成语音</span><audio class="output-audio" controls preload="none" data-audio-url="${esc(run.output_audio_url)}"></audio></div>` : '';
+    const inputUrl = run.input && run.input.audio_url ? run.input.audio_url : '';
+    const inputAudio = inputUrl ? `<div class="run-audio"><span class="message-label">输入音频</span><audio class="input-audio" controls preload="none" data-audio-url="${esc(inputUrl)}"></audio></div>` : '';
+    const audio = outputAudio + inputAudio;
+    const body = [];
+    if (transcript || !isTerminal(run.status)) body.push(`<div class="message-box prompt"><span class="message-label">${run.origin === 'panel_text' ? '输入' : '识别'}</span><div class="transcript-text">${transcript ? lines(transcript) : '等待转写…'}</div></div>`);
+    if (reply || !isTerminal(run.status)) body.push(`<div class="message-box reply"><span class="message-label">SoulMate</span><div class="reply-text${run.reply ? '' : ' partial'}">${reply ? lines(reply) : '等待回复…'}</div></div>`);
+    if (run.error) body.push(`<div class="run-error">${esc(run.error)}</div>`);
+    return `<article class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc((transcript || '等待输入').slice(0, 44))}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span>${run.model ? `<span class="tiny-badge">${esc(run.model)}</span>` : ''}</div>${stageHtml(run, true)}${body.join('')}${audio}</article>`;
+  }
+
+  async function loadAudio(el, url) {
+    if (!url || el.dataset.loaded === '1') return;
+    if (el._audioLoad) return el._audioLoad;
+    el.dataset.loaded = '1';
+    el._audioLoad = (async () => {
+      try {
+        const response = await fetch(url, { headers: authHeaders() });
+        if (!response.ok) throw new Error('audio');
+        const blob = await response.blob();
+        el.src = URL.createObjectURL(blob);
+      } catch (err) {
+        el.src = url;
+      } finally {
+        el._audioLoad = null;
+      }
+    })();
+    return el._audioLoad;
+  }
+
+  function hydrateAudio(root) {
+    $$('audio[data-audio-url]', root).forEach((el) => loadAudio(el, el.dataset.audioUrl));
+  }
+
+  function renderRuns() {
+    const list = $('#runs-list');
+    const summary = state.runsSummary || (state.status && state.status.summary) || {};
+    $('#runs-summary').innerHTML = `<span class="badge">全部 ${Number(summary.total || state.runs.length)}</span><span class="badge">已完成 ${Number(summary.succeeded || 0)}</span><span class="badge">失败 ${Number(summary.failed || 0)}</span><span class="badge">进行中 ${Number(summary.active || 0)}</span>`;
+    state.runsSignature = state.runs.map((run) => `${run.id}:${run.status}`).join('|');
+    if (!state.runs.length) {
+      list.innerHTML = '<div class="card"><div class="empty-state"><p>还没有运行记录。去语音实验说第一句话吧。</p></div></div>';
+      return;
+    }
+    list.innerHTML = state.runs.map(runCardHtml).join('');
+    hydrateAudio(list);
+  }
+
+function renderModuleTabs() {
+    const wrap = $('#module-tabs');
+    wrap.innerHTML = ROLES.map((role) => {
+      const meta = roleMeta(role);
+      const active = state.selectedRole === role ? ' is-active' : '';
+      return `<button class="module-tab${active}" role="tab" aria-selected="${state.selectedRole === role}" data-module-tab="${role}"><span class="status-dot ${healthDot(healthFor(role))}"></span><span>${esc(meta ? meta.label : role)}</span></button>`;
+    }).join('');
+  }
+
+  function renderModuleForm() {
+    const role = state.selectedRole;
+    const meta = roleMeta(role);
+    const draft = state.drafts[role];
+    const kind = kindMeta(role, draft ? draft.kind : '');
+    const health = healthFor(role);
+    if (!meta || !draft) return;
+    const kinds = meta.kinds.map((item) => `<option value="${esc(item.kind)}" ${item.kind === draft.kind ? 'selected' : ''}>${esc(item.label)}</option>`).join('');
+    const options = JSON.stringify(draft.options || {}, null, 2);
+    const apiHint = draft.has_api_key ? `已保存：${esc(draft.api_key_preview || '')}。留空保持不变。` : '未设置。仅在反向代理要求鉴权时填写。';
+    const manual = draft.kind === 'manual';
+    const html = `
+      <div class="module-head">
+        <div><span class="eyebrow">MODULE / ${esc(role.toUpperCase())}</span><h2>${esc(meta.label)}</h2><p>${esc(meta.description)}</p></div>
+        <span class="badge ${health && health.ok ? 'ok' : 'muted'}">${esc(healthText(health))}</span>
+      </div>
+      <form id="module-form" class="module-form">
+        <div class="form-grid">
+          <div class="field">
+            <span class="field-label">适配器</span>
+            <select name="kind">${kinds}</select>
+            <div class="help">${esc(kind ? kind.description : '')}</div>
+          </div>
+          <div class="field">
+            <span class="field-label">服务地址（Base URL）</span>
+            <input type="url" name="base_url" value="${esc(draft.base_url || '')}" placeholder="${esc(kind ? kind.default_base_url : '')}" ${manual ? 'disabled' : ''}>
+            <div class="help">${manual ? '手动模式不需要服务地址。' : '切换适配器会重置为新类型的默认地址与选项。'}</div>
+          </div>
+          <div class="field is-full">
+            <label class="check-line"><input type="checkbox" name="enabled" ${draft.enabled ? 'checked' : ''}><span>启用此模块</span><small>停用后管线会在对应阶段失败；KWS 停用会停止监听。</small></label>
+          </div>
+          <div class="field is-full">
+            <span class="field-label">API Key（可选）</span>
+            <input type="password" name="api_key" value="${esc(draft.api_key || '')}" autocomplete="off" placeholder="留空保持不变">
+            <div class="help">${apiHint}</div>
+            <label class="check-line"><input type="checkbox" name="clear_api_key" ${draft.clear_api_key ? 'checked' : ''}><span>清除已保存的密钥</span></label>
+          </div>
+          <div class="field is-full">
+            <span class="field-label">管线选项（JSON）</span>
+            <textarea name="options_json" spellcheck="false">${esc(options)}</textarea>
+            <div class="help">字段和取值随适配器变化，保存时会按当前适配器校验。</div>
+          </div>
+        </div>
+        <div class="module-actions">
+          <button class="btn btn-primary" type="submit">保存配置</button>
+          <button class="btn btn-ghost" type="button" id="module-test-btn">测试连接</button>
+          <span class="spacer"></span>
+          <span class="hint" id="module-dirty-hint"></span>
+        </div>
+        <div id="module-test-result" class="test-result" hidden></div>
+      </form>`;
+    $('#module-form-wrap').innerHTML = html;
+  }
+
+  function captureModuleForm(role) {
+    const form = $('#module-form');
+    const draft = state.drafts[role];
+    if (!form || !draft) return;
+    const field = (name) => form.elements.namedItem(name);
+    draft.kind = field('kind') ? field('kind').value : draft.kind;
+    draft.base_url = field('base_url') ? field('base_url').value.trim() : draft.base_url;
+    draft.enabled = !!(field('enabled') && field('enabled').checked);
+    draft.api_key = field('api_key') ? field('api_key').value : '';
+    draft.clear_api_key = !!(field('clear_api_key') && field('clear_api_key').checked);
+    const optionsText = field('options_json') ? field('options_json').value : '{}';
+    try {
+      const parsed = JSON.parse(optionsText || '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        draft.options = parsed;
+      }
+    } catch (err) {
+      toast('管线选项不是有效 JSON，已保留上一次的值。', 'error');
+    }
+  }
+
+  async function saveModule(quiet = false) {
+    const role = state.selectedRole;
+    captureModuleForm(role);
+    const draft = state.drafts[role];
+    if (!draft) return false;
+    const module = { kind: draft.kind, enabled: draft.enabled, base_url: draft.base_url, options: draft.options };
+    if (draft.api_key) module.api_key = draft.api_key;
+    if (draft.clear_api_key) module.clear_api_key = true;
+    try {
+      const data = await request('/api/config', { method: 'PUT', body: { modules: { [role]: module } } });
+      state.config = data.config;
+      initDraft(role);
+      renderModuleTabs();
+      renderModuleForm();
+      renderPipelinePanel();
+      delete state.remote[role];
+      state.remoteErrors[role] = '';
+      renderRemotePanel();
+      loadRemote(role);
+      if (!quiet) toast('模块配置已保存，热切换完成');
+      refreshStatus();
+      return true;
+    } catch (err) {
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+      return false;
+    }
+  }
+
+  async function testModule() {
+    const role = state.selectedRole;
+    if (!(await saveModule(true))) return;
+    const box = $('#module-test-result');
+    if (!box) return;
+    try {
+      const data = await request(`/api/modules/${role}/test`, { method: 'POST' });
+      const module = data.module || {};
+      const parts = [module.ok ? '连接成功' : '连接失败', module.status || '', module.latency_ms != null ? Math.round(module.latency_ms) + ' ms' : '', module.detail || ''].filter(Boolean);
+      box.hidden = false;
+      box.className = 'test-result ' + (module.ok ? 'ok' : 'err');
+      box.textContent = parts.join(' · ');
+    } catch (err) {
+      box.hidden = false;
+      box.className = 'test-result err';
+      box.textContent = err.message;
+    }
+  }
+
+  function remoteKwsHtml(remote) {
+    const settings = remote.settings || {};
+    const kernel = remote.kernel || {};
+    return `<form id="kws-remote-form" class="remote-block">
+      <div class="remote-title">唤醒内核 <span class="badge ${kernel.running ? 'ok' : 'muted'}">${esc(kernel.state || '未知')}</span></div>
+      <div class="form-grid">
+        <div class="field"><span class="field-label">说话人阈值</span><input type="number" name="speaker_threshold" min="0" max="1" step="0.01" value="${esc(settings.speaker_threshold ?? '')}"></div>
+        <div class="field"><span class="field-label">唤醒阈值</span><input type="number" name="wake_threshold" min="0" max="1" step="0.01" value="${esc(settings.wake_threshold ?? '')}"></div>
+        <div class="field is-full"><label class="check-line"><input type="checkbox" name="auto_transcribe" ${settings.auto_transcribe ? 'checked' : ''}><span>KWS 录音后自动转写</span><small>建议关闭：SoulMate 管线会调用 ASR。</small></label></div>
+      </div>
+      <div class="remote-actions">
+        <button class="btn btn-ghost btn-sm" type="submit">保存 KWS 设置</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-kernel-action="restart">重启内核</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-kernel-action="${kernel.enabled ? 'disable' : 'enable'}">${kernel.enabled ? '暂停监听' : '启用监听'}</button>
+      </div>
+    </form>`;
+  }
+
+  function remoteAnimusHtml(remote) {
+    const personas = remote.personas || [];
+    const providers = remote.providers || [];
+    const active = remote.active_persona || '';
+    const personaOptions = personas.map((item) => `<option value="${esc(item.id)}" ${item.id === active ? 'selected' : ''}>${esc(item.name)}</option>`).join('');
+    let modelOptions = '';
+    providers.forEach((provider) => {
+      (provider.models || []).forEach((model) => {
+        const value = provider.id + '::' + model.id;
+        const selected = remote.default && remote.default.providerId === provider.id && remote.default.modelId === model.id;
+        modelOptions += `<option value="${esc(value)}" ${selected ? 'selected' : ''}>${esc(provider.name + ' / ' + (model.name || model.id))}</option>`;
+      });
+    });
+    const providerList = providers.map((item) => `<div class="provider-item"><span class="provider-name">${esc(item.name)}</span><span class="provider-meta">${esc(item.baseURL || '')} · ${item.hasKey ? '已配置密钥' : '无密钥'}</span></div>`).join('');
+    return `<div class="remote-block">
+      <div class="remote-title">Animus 人格与模型</div>
+      <div class="form-grid">
+        <div class="field"><span class="field-label">当前人格</span><select id="animus-persona">${personaOptions}</select></div>
+        <div class="field"><span class="field-label">默认模型</span><select id="animus-default-model">${modelOptions}</select></div>
+      </div>
+      <div class="remote-actions">
+           <button class="btn btn-ghost btn-sm" type="button" id="animus-switch-persona">切换人格</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="animus-set-default">设为默认模型</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="animus-reset-session">重置最近会话</button>
+      </div>
+      <div class="provider-list">${providerList}</div>
+    </div>`;
+  }
+
+  function remoteGenericHtml(remote) {
+    const note = remote.note || '当前适配器没有专属远端设置。';
+    return `<div class="remote-block"><div class="remote-note">${esc(note)}</div></div>`;
+  }
+
+  function remoteVoicesHtml(remote) {
+    const voices = remote.voices || [];
+    if (!voices.length) {
+      return `<div class="remote-block"><div class="remote-note">CosyVoice 还没有已保存音色。请先在 CosyVoice WebUI 中保存一个音色。</div></div>`;
+    }
+    const chips = voices.map((voice) => `<button class="voice-chip" type="button" data-voice="${esc(voice)}">${esc(voice)}</button>`).join('');
+    return `<div class="remote-block"><div class="remote-title">可用音色</div><div class="voice-chips">${chips}</div><div class="remote-note">点击音色名会填入上方管线选项，保存后生效。</div></div>`;
+  }
+
+  async function loadRemote(role) {
+    try {
+      state.remote[role] = await request(`/api/modules/${role}/remote`);
+      state.remoteErrors[role] = '';
+    } catch (err) {
+      state.remoteErrors[role] = err.message;
+    }
+    if (state.selectedRole === role) renderRemotePanel();
+  }
+
+  function renderRemotePanel() {
+    const role = state.selectedRole;
+    const remote = state.remote[role];
+    const wrap = $('#remote-panel');
+    if (!remote) {
+      wrap.innerHTML = `<div class="empty-state"><p>${esc(state.remoteErrors[role] || '正在读取远端设置…')}</p></div>`;
+      return;
+    }
+    const health = remote.health || {};
+    const badge = `<span class="badge ${health.ok ? 'ok' : 'err'}">${health.ok ? '服务可达' : '不可达'}</span>`;
+    let body = remoteGenericHtml(remote);
+    if (role === 'wake' && remote.capabilities && remote.capabilities.settings) body = remoteKwsHtml(remote);
+    if (role === 'llm' && remote.capabilities && remote.capabilities.personas) body = remoteAnimusHtml(remote);
+    if (role === 'tts' && remote.capabilities && remote.capabilities.voices) body = remoteVoicesHtml(remote);
+    const detail = health.detail ? `<div class="error-banner">${esc(health.detail)}</div>` : '';
+    wrap.innerHTML = `<div class="card-head"><div><span class="eyebrow">REMOTE</span><h2>远端状态与设置</h2></div>${badge}</div>${detail}${body}`;
+  }
+
+  function renderPipelinePanel() {
+    if (!state.config) return;
+    const p = state.config.pipeline || {};
+    const wrap = $('#pipeline-panel');
+    wrap.innerHTML = `<div class="card-head"><div><span class="eyebrow">PIPELINE</span><h2>管线偏好</h2></div></div>
+      <form id="pipeline-form" class="form-grid">
+        <div class="field"><span class="field-label">保留运行记录数</span><input type="number" name="retain_runs" min="1" max="1000" value="${esc(p.retain_runs)}"></div>
+        <div class="field"><span class="field-label">最大音频 (MB)</span><input type="number" name="max_audio_mb" min="1" max="200" value="${esc(p.max_audio_mb)}"></div>
+        <div class="field"><span class="field-label">最大输入文本长度</span><input type="number" name="max_text_chars" min="100" max="20000" value="${esc(p.max_text_chars)}"></div>
+        <div class="field"><label class="check-line"><input type="checkbox" name="clean_tts_text" ${p.clean_tts_text ? 'checked' : ''}><span>合成前清理 Markdown / HTML</span></label></div>
+        <div class="field is-full"><button class="btn btn-primary" type="submit">保存管线偏好</button></div>
+      </form>`;
+  }
+
+function writeString(view, offset, text) {
+    for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i));
+  }
+
+  function encodeWav(samples, sampleRate) {
+    const buffer = new ArrayBuffer(44 + samples.length * 2);
+    const view = new DataView(buffer);
+    writeString(view, 0, 'RIFF');
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeString(view, 8, 'WAVE');
+    writeString(view, 12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeString(view, 36, 'data');
+    view.setUint32(40, samples.length * 2, true);
+    let offset = 44;
+    for (let i = 0; i < samples.length; i += 1) {
+      const sample = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+      offset += 2;
+    }
+    return new Blob([buffer], { type: 'audio/wav' });
+  }
+
+  class MicRecorder {
+    async start() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('浏览器不支持麦克风录音');
+      this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      this.rate = this.ctx.sampleRate;
+      this.source = this.ctx.createMediaStreamSource(this.stream);
+      this.processor = this.ctx.createScriptProcessor(4096, 1, 1);
+      this.chunks = [];
+      this.length = 0;
+      this.processor.onaudioprocess = (event) => {
+        const data = event.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(data.length);
+        copy.set(data);
+        this.chunks.push(copy);
+        this.length += copy.length;
+      };
+      this.mute = this.ctx.createGain();
+      this.mute.gain.value = 0;
+      this.source.connect(this.processor);
+      this.processor.connect(this.mute);
+      this.mute.connect(this.ctx.destination);
+      if (this.ctx.state === 'suspended') await this.ctx.resume();
+    }
+
+    async stop() {
+      const duration = this.rate ? this.length / this.rate : 0;
+      if (this.stream) this.stream.getTracks().forEach((track) => track.stop());
+      if (this.ctx) { try { await this.ctx.close(); } catch (err) { /* ignore */ } }
+      if (duration < 0.3) throw new Error('录音太短，请至少说半秒钟再停止。');
+      const merged = new Float32Array(this.length);
+      let offset = 0;
+      for (const chunk of this.chunks) { merged.set(chunk, offset); offset += chunk.length; }
+      let samples = merged;
+      if (this.rate !== 16000) {
+        const length = Math.max(1, Math.ceil(merged.length * 16000 / this.rate));
+        const offline = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, length, 16000);
+        const buffer = offline.createBuffer(1, merged.length, this.rate);
+        buffer.copyToChannel(merged, 0);
+        const source = offline.createBufferSource();
+        source.buffer = buffer;
+        source.connect(offline.destination);
+        source.start();
+        const rendered = await offline.startRendering();
+        samples = rendered.getChannelData(0);
+      }
+      return encodeWav(samples, 16000);
+    }
+  }
+
+function renderStudioRecent() {
+    const list = $('#studio-recent-list');
+    if (!list) return;
+    if (!state.runs.length) {
+      list.innerHTML = '<div class="empty-state"><p>还没有记录。</p></div>';
+      return;
+    }
+    list.innerHTML = state.runs.slice(0, 4).map(runSummaryHtml).join('');
+  }
+
+  function renderStudioRun(run) {
+    const box = $('#studio-run');
+    const empty = $('#studio-run-empty');
+    const badge = $('#studio-run-badge');
+    empty.hidden = true;
+    box.hidden = false;
+    badge.textContent = STATE_LABEL[run.status] || run.status;
+    box.innerHTML = runCardHtml(run);
+    hydrateAudio(box);
+  }
+
+  async function maybeAutoplay(run) {
+    if (!run || run.status !== 'succeeded' || !run.output_audio_url) return;
+    if (state.view !== 'studio') return;
+    if (!$('#autoplay-toggle').checked) return;
+    if (state.autoplayed.has(run.id)) return;
+    const audio = $('#studio-run audio.output-audio');
+    if (!audio) return;
+    state.autoplayed.add(run.id);
+    try {
+      await loadAudio(audio, run.output_audio_url);
+      await audio.play();
+    } catch (err) {
+      toast('浏览器阻止了自动播放，请点击音频的播放按钮。');
+    }
+  }
+
+  function setActiveRun(run, allowAutoplay = false) {
+    clearInterval(state.activeTimer);
+    state.activeTimer = null;
+    state.activeRun = run;
+    renderStudioRun(run);
+    if (!isTerminal(run.status)) {
+      state.activeTimer = setInterval(pollActiveRun, 400);
+    } else if (allowAutoplay) {
+      maybeAutoplay(run);
+    }
+  }
+
+  async function pollActiveRun() {
+    const current = state.activeRun;
+    if (!current) return;
+    try {
+      const data = await request(`/api/runs/${current.id}`);
+      const run = data.run;
+      const changed = ['status', 'reply', 'partial_reply', 'transcript', 'error'].some((key) => run[key] !== current[key]);
+      state.activeRun = run;
+      if (changed) renderStudioRun(run);
+      if (isTerminal(run.status)) {
+        clearInterval(state.activeTimer);
+        state.activeTimer = null;
+        renderStudioRun(run);
+        if (run.status === 'succeeded') {
+          await maybeAutoplay(run);
+          pollRuns();
+        } else {
+          toast(run.error || '生成失败', 'error');
+        }
+      }
+    } catch (err) {
+      /* next tick */
+    }
+  }
+
+  async function submitAudio(blob, filename) {
+    const form = new FormData();
+    form.append('file', blob, filename);
+    $('#studio-run-badge').textContent = '上传中…';
+    try {
+      const data = await request('/api/pipeline/audio', { method: 'POST', body: form });
+      setActiveRun(data.run, true);
+    } catch (err) {
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+    }
+  }
+
+  async function submitText(value) {
+    const text = String(value || '').trim();
+    if (!text) {
+      toast('先输入一句话', 'error');
+      return;
+    }
+    $('#studio-run-badge').textContent = '发送中…';
+    try {
+      const data = await request('/api/pipeline/text', { method: 'POST', body: { text } });
+      setActiveRun(data.run, true);
+    } catch (err) {
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+    }
+  }
+
+  async function toggleMic() {
+    const button = $('#mic-button');
+    const label = $('#mic-label');
+    const status = $('#mic-status');
+    const timer = $('#mic-timer');
+    if (!state.recording) {
+      try {
+        state.mic = new MicRecorder();
+        await state.mic.start();
+      } catch (err) {
+        toast(err.message || '无法打开麦克风', 'error');
+        return;
+      }
+      state.recording = true;
+      state.micStart = Date.now();
+      button.classList.add('is-recording');
+      button.setAttribute('aria-pressed', 'true');
+      label.textContent = '正在聆听…再点一次停止';
+      status.textContent = '录音会在停止后自动上传并进入管线。';
+      clearInterval(state.micTimer);
+      state.micTimer = setInterval(() => {
+        const seconds = Math.floor((Date.now() - state.micStart) / 1000);
+        timer.textContent = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+      }, 250);
+    } else {
+      state.recording = false;
+      clearInterval(state.micTimer);
+      state.micTimer = null;
+      button.classList.remove('is-recording');
+      button.setAttribute('aria-pressed', 'false');
+      label.textContent = '处理录音…';
+      try {
+        const blob = await state.mic.stop();
+        label.textContent = '点击开始说话';
+        await submitAudio(blob, 'voice-input.wav');
+      } catch (err) {
+        label.textContent = '开始说话';
+        toast(err.message || '录音失败', 'error');
+      }
+    }
+  }
+
+async function remoteAction(role, payload) {
+    try {
+      await request(`/api/modules/${role}/actions`, { method: 'POST', body: payload });
+      toast('操作已完成');
+      refreshStatus();
+      loadRemote(role);
+    } catch (err) {
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+    }
+  }
+
+  function setModuleOption(key, value) {
+    if (state.view !== 'modules') return;
+    const role = state.selectedRole;
+    const field = $('#module-form [name="options_json"]');
+    const draft = state.drafts[role];
+    if (!field || !draft) return;
+    let options = {};
+    try { options = JSON.parse(field.value || '{}'); } catch (err) { options = clone(draft.options || {}); }
+    if (!options || typeof options !== 'object' || Array.isArray(options)) options = {};
+    options[key] = value;
+    field.value = JSON.stringify(options, null, 2);
+    draft.options = options;
+    toast('已填入 ' + key + '，保存模块配置后生效');
+  }
+
+  function switchModule(role) {
+    if (!ROLES.includes(role)) return;
+    if (state.view === 'modules') captureModuleForm(state.selectedRole);
+    state.selectedRole = role;
+    renderModuleTabs();
+    renderModuleForm();
+    renderRemotePanel();
+    loadRemote(role);
+  }
+
+function onClick(event) {
+    const viewTarget = event.target.closest('[data-view]');
+    if (viewTarget) { navigate(viewTarget.dataset.view); return; }
+    const gotoRole = event.target.closest('[data-goto-role]');
+    if (gotoRole) { state.selectedRole = gotoRole.dataset.gotoRole; navigate('modules'); return; }
+    const tab = event.target.closest('[data-module-tab]');
+    if (tab) { switchModule(tab.dataset.moduleTab); return; }
+    if (event.target.closest('[data-retry-boot]')) { boot(); return; }
+    if (event.target.closest('#module-test-btn')) { testModule(); return; }
+    const kernel = event.target.closest('[data-kernel-action]');
+    if (kernel) { remoteAction('wake', { action: kernel.dataset.kernelAction }); return; }
+    if (event.target.closest('#animus-switch-persona')) {
+      const select = $('#animus-persona');
+      if (select) remoteAction('llm', { action: 'switch_persona', id: select.value });
+      return;
+    }
+    if (event.target.closest('#animus-set-default')) {
+      const select = $('#animus-default-model');
+      if (select) {
+        const parts = String(select.value).split('::');
+        remoteAction('llm', { action: 'set_default_model', providerId: parts[0], modelId: parts.slice(1).join('::') });
+      }
+      return;
+    }
+    if (event.target.closest('#animus-reset-session')) { remoteAction('llm', { action: 'reset_latest_session' }); return; }
+    const voice = event.target.closest('[data-voice]');
+    if (voice) { setModuleOption('voice', voice.dataset.voice); return; }
+    if (event.target.closest('#refresh-runs')) { pollRuns(); return; }
+    if (event.target.closest('#studio-refresh-runs')) { pollRuns(); renderStudioRecent(); return; }
+  }
+
+async function onSubmit(event) {
+    const form = event.target;
+    if (form.id === 'token-form') {
+      event.preventDefault();
+      const value = $('#token-input').value.trim();
+      if (value) localStorage.setItem('soulmate_token', value);
+      else localStorage.removeItem('soulmate_token');
+      closeTokenModal();
+      boot();
+      return;
+    }
+    if (form.id === 'text-form') {
+      event.preventDefault();
+      const input = $('#text-input');
+      const text = input.value.trim();
+      if (!text) { toast('先输入一句话', 'error'); return; }
+      input.value = '';
+      await submitText(text);
+      return;
+    }
+    if (form.id === 'module-form') {
+      event.preventDefault();
+      await saveModule();
+      return;
+    }
+    if (form.id === 'kws-remote-form') {
+      event.preventDefault();
+      const payload = {
+        speaker_threshold: Number(form.elements.speaker_threshold.value),
+        wake_threshold: Number(form.elements.wake_threshold.value),
+        auto_transcribe: form.elements.auto_transcribe.checked,
+      };
+      try {
+        await request('/api/modules/wake/remote', { method: 'PUT', body: payload });
+        toast('KWS 运行时设置已更新');
+        loadRemote('wake');
+        refreshStatus();
+      } catch (err) {
+        if (err.message !== '需要访问令牌') toast(err.message, 'error');
+      }
+      return;
+    }
+    if (form.id === 'pipeline-form') {
+      event.preventDefault();
+      const payload = {
+        retain_runs: Number(form.elements.retain_runs.value),
+        max_audio_mb: Number(form.elements.max_audio_mb.value),
+        max_text_chars: Number(form.elements.max_text_chars.value),
+        clean_tts_text: form.elements.clean_tts_text.checked,
+      };
+      try {
+        const data = await request('/api/config', { method: 'PUT', body: { pipeline: payload } });
+        state.config = data.config;
+        renderPipelinePanel();
+        toast('管线偏好已保存');
+        refreshStatus();
+      } catch (err) {
+        if (err.message !== '需要访问令牌') toast(err.message, 'error');
+      }
+    }
+  }
+
+  function onChange(event) {
+    const target = event.target;
+    if (target.matches('#module-form select[name="kind"]')) {
+      const role = state.selectedRole;
+      captureModuleForm(role);
+      const nextKind = target.value;
+      const meta = kindMeta(role, nextKind);
+      const draft = state.drafts[role];
+      draft.kind = nextKind;
+      draft.base_url = meta ? meta.default_base_url : '';
+      draft.options = defaultOptions(meta);
+      draft.api_key = '';
+      draft.clear_api_key = false;
+      renderModuleForm();
+      return;
+    }
+    if (target.closest('#module-form')) {
+      const hint = $('#module-dirty-hint');
+      if (hint) hint.textContent = '有未保存的更改';
+    }
+    if (target.id === 'autoplay-toggle') {
+      state.autoPlay = target.checked;
+      try { localStorage.setItem('soulmate_autoplay', target.checked ? '1' : '0'); } catch (err) { /* storage unavailable */ }
+      return;
+    }
+    if (target.id === 'audio-upload') {
+      const file = target.files && target.files[0];
+      target.value = '';
+      if (file) submitAudio(file, file.name || 'upload.wav');
+    }
+  }
+
+  function onKeydown(event) {
+    if (event.key === 'Escape' && !$('#token-modal').hidden) {
+      closeTokenModal();
+      return;
+    }
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const step = event.target.closest ? event.target.closest('.pipe-step[role="button"]') : null;
+    if (step) {
+      event.preventDefault();
+      step.click();
+    }
+  }
+
+  function onAuxClick(event) {
+    if (event.target.closest('#sidebar-token-btn')) {
+      openTokenModal('输入访问令牌。');
+      return;
+    }
+    if (event.target.closest('#token-cancel') || event.target === $('#token-modal')) {
+      closeTokenModal();
+    }
+  }
+
+  function restoreAutoplay() {
+    const toggle = $('#autoplay-toggle');
+    if (!toggle) return;
+    let saved = '';
+    try { saved = localStorage.getItem('soulmate_autoplay') || ''; } catch (err) { saved = ''; }
+    toggle.checked = saved === '1';
+    state.autoPlay = toggle.checked;
+  }
+
+  function bindEvents() {
+    document.addEventListener('click', onClick);
+    document.addEventListener('click', onAuxClick);
+    document.addEventListener('submit', onSubmit);
+    document.addEventListener('change', onChange);
+    document.addEventListener('keydown', onKeydown);
+    $('#mic-button').addEventListener('click', toggleMic);
+  }
+
+  restoreAutoplay();
+  bindEvents();
+  boot();
+})();

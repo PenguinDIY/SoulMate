@@ -1,0 +1,629 @@
+"""Tests for configuration, audio helpers, the HTTP API and the pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import time
+import wave
+
+import pytest
+from fastapi.testclient import TestClient
+
+from soulmate.adapters.base import ASRResult, AdapterError, HealthResult, LLMResult, TTSResult
+from soulmate.adapters.wake import ManualWakeAdapter, PollResult, WakeRecording
+from soulmate.app import create_app
+from soulmate.audio import audio_extension, clean_for_speech, strip_wake_prefix, wav_duration
+from soulmate.config import DEFAULT_PIPELINE, SettingsStore
+
+ROLES = ("wake", "asr", "llm", "tts")
+
+
+@pytest.fixture(autouse=True)
+def clean_soulmate_env(monkeypatch):
+    for name in (
+        "SOULMATE_ACCESS_TOKEN",
+        "SOULMATE_KWS_URL",
+        "SOULMATE_ASR_URL",
+        "SOULMATE_LLM_URL",
+        "SOULMATE_TTS_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def make_wav(seconds: float = 0.2, rate: int = 16000) -> bytes:
+    frames = int(seconds * rate)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(rate)
+        writer.writeframes(b"\x00\x00" * frames)
+    return buffer.getvalue()
+
+
+def make_store(tmp_path, *, wake_kind: str = "manual", wake_enabled: bool = False, pipeline=None):
+    store = SettingsStore(tmp_path / "data")
+    wake = {"kind": wake_kind, "enabled": wake_enabled}
+    if wake_kind == "kws":
+        wake["base_url"] = "http://127.0.0.1:50020"
+        wake["options"] = {"poll_interval": 0.5}
+    store.update({"modules": {"wake": wake}})
+    if pipeline:
+        store.update({"pipeline": pipeline})
+    return store
+
+
+class FakeAdapter:
+    role = ""
+    kind = "fake"
+    label = "Fake adapter"
+    base_url = "http://fake.local"
+    supports_watch = False
+
+    def __init__(self, **kwargs):
+        self.options = {}
+        self.closed = False
+
+    async def health(self):
+        return HealthResult(True, "ready", "fake ready", {"fake": True}, 1.0)
+
+    async def remote_state(self):
+        health = await self.health()
+        return {"capabilities": {}, "health": health.as_dict()}
+
+    async def aclose(self):
+        self.closed = True
+
+
+class FakeASR(FakeAdapter):
+    role = "asr"
+    kind = "asr"
+    label = "Fake ASR"
+
+    def __init__(self, text: str = "你好，小智！今天天气怎么样？", language: str = "zh", error=None):
+        super().__init__()
+        self.text = text
+        self.language = language
+        self.error = error
+        self.calls = []
+
+    async def transcribe(self, audio, filename, content_type):
+        self.calls.append((filename, content_type, len(audio)))
+        if self.error:
+            raise self.error
+        return ASRResult(text=self.text, language=self.language)
+
+    async def remote_state(self):
+        health = await self.health()
+        return {
+            "capabilities": {"transcribe": True},
+            "health": health.as_dict(),
+            "note": "fake ASR remote state",
+        }
+
+
+class FakeLLM(FakeAdapter):
+    role = "llm"
+    kind = "animus"
+    label = "Fake LLM"
+
+    def __init__(
+        self,
+        content: str = "**Hello** [there](https://example.com) 👋",
+        error=None,
+    ):
+        super().__init__()
+        self.content = content
+        self.error = error
+        self.messages = []
+
+    async def chat(self, message, *, on_delta=None):
+        self.messages.append(message)
+        if self.error:
+            raise self.error
+        if on_delta:
+            on_delta("Hel")
+            on_delta("lo")
+        return LLMResult(
+            content=self.content,
+            model="fake-model",
+            provider="fake-provider",
+            session_id="sess-1",
+            usage={"total_tokens": 7},
+        )
+
+
+class SerialLLM(FakeLLM):
+    """Records the maximum number of chats that ran at the same time."""
+
+    def __init__(self):
+        super().__init__(content="ok")
+        self.active = 0
+        self.max_active = 0
+
+    async def chat(self, message, *, on_delta=None):
+        self.messages.append(message)
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(0.25)
+            if on_delta:
+                on_delta("ok")
+            return LLMResult(content="ok", model="serial-model", provider="fake")
+        finally:
+            self.active -= 1
+
+
+class FakeTTS(FakeAdapter):
+    role = "tts"
+    kind = "cosyvoice"
+    label = "Fake TTS"
+
+    def __init__(self, audio: bytes | None = None, error=None):
+        super().__init__()
+        self.audio = audio or make_wav()
+        self.error = error
+        self.texts = []
+
+    async def synth(self, text):
+        self.texts.append(text)
+        if self.error:
+            raise self.error
+        return TTSResult(audio=self.audio)
+
+
+class FakeWake(FakeAdapter):
+    role = "wake"
+    kind = "kws"
+    label = "Fake KWS"
+    base_url = "http://127.0.0.1:50020"
+    supports_watch = True
+
+    def __init__(self, recording=None):
+        super().__init__()
+        self.options = {"poll_interval": 0.2}
+        self.baseline_calls = 0
+        self.poll_cursors = []
+        self._polls = 0
+        self.recording = recording or WakeRecording(
+            id="rec-1",
+            audio=make_wav(),
+            filename="rec-1.wav",
+            content_type="audio/wav",
+            metadata={"id": "rec-1"},
+        )
+
+    async def baseline_cursor(self):
+        self.baseline_calls += 1
+        return 5
+
+    async def poll(self, cursor):
+        self.poll_cursors.append(cursor)
+        self._polls += 1
+        if self._polls == 1:
+            return PollResult(cursor=7, recordings=[self.recording], errors=[])
+        return PollResult(cursor=cursor, recordings=[], errors=[])
+
+
+def make_app(store, fakes=None):
+    app = create_app(store)
+    manager = app.state.manager
+    manager._adapters["wake"] = ManualWakeAdapter(manager._config["modules"]["wake"])
+    manager._adapters["asr"] = FakeASR()
+    manager._adapters["llm"] = FakeLLM()
+    manager._adapters["tts"] = FakeTTS()
+    if fakes:
+        manager._adapters.update(fakes)
+    return app
+
+
+def wait_for_run(client, run_id, timeout: float = 5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = client.get(f"/api/runs/{run_id}")
+        assert response.status_code == 200, response.text
+        run = response.json()["run"]
+        if run["status"] in ("succeeded", "failed"):
+            return run
+        time.sleep(0.02)
+    raise AssertionError(f"run {run_id} did not finish within {timeout}s")
+
+
+# ---------- audio helpers ----------
+
+
+def test_strip_wake_prefix_only_matches_the_beginning():
+    words = ["你好小智"]
+    assert strip_wake_prefix("你好，小智！今天天气怎么样？", words) == "今天天气怎么样？"
+    assert strip_wake_prefix("你好 小智 今天", words) == "今天"
+    assert strip_wake_prefix("我觉得你好小智不错", words) == "我觉得你好小智不错"
+    assert strip_wake_prefix("小志今天天气怎么样", words) == "小志今天天气怎么样"
+    assert strip_wake_prefix("随便说点什么", words) == "随便说点什么"
+
+
+def test_strip_wake_prefix_prefers_the_longest_phrase():
+    words = ["你好", "你好小智"]
+    assert strip_wake_prefix("你好小智，走吧", words) == "走吧"
+    assert strip_wake_prefix("HELLO WORLD", ["hello"]) == "WORLD"
+
+
+def test_clean_for_speech_removes_markdown_and_emoji():
+    text = "**Hello** [there](https://example.com) 👋\n\n```python\nprint(1)\n```"
+    assert clean_for_speech(text) == "Hello there"
+
+
+def test_audio_extension_and_wav_duration():
+    assert audio_extension("clip.WAV", "application/octet-stream") == ".wav"
+    assert audio_extension("clip.bin", "audio/mpeg; charset=utf-8") == ".mp3"
+    assert audio_extension("clip.bin", "audio/webm") == ".webm"
+    assert audio_extension("clip.bin", "audio/x-custom") == ".wav"
+    with pytest.raises(ValueError):
+        audio_extension("clip.bin", "application/octet-stream")
+    assert wav_duration(make_wav(0.25)) == pytest.approx(0.25, abs=0.01)
+    assert wav_duration(b"not a wav file") is None
+
+
+# ---------- configuration ----------
+
+
+def test_default_and_environment_configuration(monkeypatch, tmp_path):
+    monkeypatch.setenv("SOULMATE_LLM_URL", "http://127.0.0.1:17788")
+    store = SettingsStore(tmp_path / "data")
+    config = store.config
+    assert config["version"] == 1
+    assert {role: config["modules"][role]["kind"] for role in ROLES} == {
+        "wake": "kws",
+        "asr": "asr",
+        "llm": "animus",
+        "tts": "cosyvoice",
+    }
+    assert config["modules"]["llm"]["base_url"] == "http://127.0.0.1:17788"
+    assert config["pipeline"] == DEFAULT_PIPELINE
+    assert (tmp_path / "data" / "config.json").is_file()
+
+
+def test_config_update_validation_and_ignored_unknown_options(tmp_path):
+    store = SettingsStore(tmp_path / "data")
+    before = store.config
+
+    with pytest.raises(ValueError):
+        store.update({"modules": {"bogus": {}}})
+    with pytest.raises(ValueError):
+        store.update({"modules": {"asr": {"base_url": "ftp://example.com"}}})
+    with pytest.raises(ValueError):
+        store.update({"modules": {"wake": {"options": {"poll_interval": 99}}}})
+    with pytest.raises(ValueError):
+        store.update({"modules": {"asr": {"enabled": "maybe"}}})
+    with pytest.raises(ValueError):
+        store.update({"pipeline": {"retain_runs": 0}})
+    assert store.config == before
+
+    updated = store.update(
+        {"modules": {"asr": {"options": {"language": "zh", "unknown_option": 1}}}}
+    )
+    options = updated["modules"]["asr"]["options"]
+    assert options["language"] == "zh"
+    assert "unknown_option" not in options
+    assert store.config["modules"]["asr"]["options"]["language"] == "zh"
+
+
+def test_secret_masking_kind_switch_and_clear(tmp_path):
+    store = SettingsStore(tmp_path / "data")
+    secret = "sk-abcdefghijklmnop"
+    store.update(
+        {
+            "modules": {
+                "asr": {
+                    "kind": "openai_asr",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": secret,
+                }
+            }
+        }
+    )
+    public = store.public_config()["modules"]["asr"]
+    assert "api_key" not in public
+    assert public["has_api_key"] is True
+    assert public["api_key_preview"] == "sk-a…mnop"
+    assert store.config["modules"]["asr"]["api_key"] == secret
+    assert store.config["modules"]["asr"]["options"]["model"] == "whisper-1"
+
+    switched = store.update(
+        {"modules": {"asr": {"kind": "asr", "base_url": "http://127.0.0.1:50010"}}}
+    )
+    assert switched["modules"]["asr"]["api_key"] == secret
+    assert switched["modules"]["asr"]["options"]["model"] == "sensevoice"
+
+    cleared = store.update({"modules": {"asr": {"clear_api_key": True}}})
+    assert cleared["modules"]["asr"]["api_key"] == ""
+
+    store.update({"modules": {"asr": {"api_key": "abc"}}})
+    assert store.public_config()["modules"]["asr"]["api_key_preview"] == "•••"
+
+
+def test_broken_config_is_backed_up_and_replaced(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "config.json").write_text("{broken", encoding="utf-8")
+    store = SettingsStore(data_dir)
+    assert store.config["modules"]["wake"]["kind"] == "kws"
+    backups = list(data_dir.glob("config.broken-*.json"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "{broken"
+    assert (data_dir / "config.json").is_file()
+
+
+# ---------- HTTP API and pipeline ----------
+
+
+def test_metadata_health_and_remote_endpoints(tmp_path):
+    store = make_store(tmp_path)
+    app = make_app(store)
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert health["ok"] is True and health["name"] == "SoulMate"
+
+        roles = client.get("/api/adapters").json()["roles"]
+        by_role = {item["role"]: item for item in roles}
+        assert set(by_role) == set(ROLES)
+        assert {"asr", "openai_asr"} <= {kind["kind"] for kind in by_role["asr"]["kinds"]}
+        language = next(
+            field
+            for kind in by_role["asr"]["kinds"]
+            if kind["kind"] == "asr"
+            for field in kind["option_fields"]
+            if field["key"] == "language"
+        )
+        assert language["type"] == "select"
+        assert {choice["value"] for choice in language["choices"]} >= {"auto", "zh"}
+
+        config = client.get("/api/config").json()
+        assert config["auth_required"] is False
+        assert "api_key" not in config["config"]["modules"]["asr"]
+
+        status = client.get("/api/status").json()
+        modules = {module["role"]: module for module in status["modules"]}
+        assert set(modules) == set(ROLES)
+        assert modules["wake"]["enabled"] is False
+        assert modules["wake"]["status"] == "disabled"
+        assert all(module["ok"] for module in modules.values() if module["enabled"])
+        assert status["watcher"]["state"] == "disabled"
+
+        tested = client.post("/api/modules/asr/test").json()["module"]
+        assert tested["ok"] is True and tested["kind"] == "asr"
+        remote = client.get("/api/modules/asr/remote").json()
+        assert remote["role"] == "asr" and remote["capabilities"] == {"transcribe": True}
+        assert client.post("/api/modules/nope/test").status_code == 404
+        assert (
+            client.put("/api/modules/wake/remote", json={"speaker_threshold": 0.5}).status_code
+            == 400
+        )
+        assert (
+            client.post("/api/modules/asr/actions", json={"action": "x"}).status_code == 400
+        )
+
+
+def test_text_pipeline_success(tmp_path):
+    store = make_store(tmp_path)
+    llm = FakeLLM()
+    tts = FakeTTS()
+    app = make_app(store, {"llm": llm, "tts": tts})
+    with TestClient(app) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        assert response.status_code == 200, response.text
+        queued = response.json()["run"]
+        assert queued["status"] == "queued"
+        run = wait_for_run(client, queued["id"])
+        assert run["status"] == "succeeded", run
+        assert run["origin"] == "panel_text"
+        assert run["transcript"] == "你好"
+        assert run["reply"] == "**Hello** [there](https://example.com) 👋"
+        assert run["reply_for_speech"] == "Hello there"
+        assert run["model"] == "fake-model"
+        assert run["provider"] == "fake-provider"
+        assert run["session_id"] == "sess-1"
+        assert run["usage"] == {"total_tokens": 7}
+        assert {stage["key"]: stage["status"] for stage in run["stages"]} == {
+            "input": "done",
+            "asr": "skipped",
+            "llm": "done",
+            "tts": "done",
+        }
+        assert "output_file" not in run
+        assert tts.texts == ["Hello there"]
+        audio = client.get(run["output_audio_url"])
+        assert audio.status_code == 200 and audio.content.startswith(b"RIFF")
+        assert client.get(f"/api/runs/{queued['id']}/input").status_code == 404
+
+        listing = client.get("/api/runs").json()
+        assert listing["runs"][0]["id"] == queued["id"]
+        assert listing["summary"]["total"] == 1
+        assert listing["summary"]["succeeded"] == 1
+
+
+def test_audio_pipeline_strips_wake_word(tmp_path):
+    store = make_store(tmp_path, wake_kind="kws", wake_enabled=False)
+    asr = FakeASR(text="你好，小智！今天天气真好。")
+    tts = FakeTTS()
+    app = make_app(store, {"asr": asr, "llm": FakeLLM(content="好的"), "tts": tts})
+    with TestClient(app) as client:
+        audio = make_wav(0.25)
+        response = client.post(
+            "/api/pipeline/audio", files={"file": ("clip.wav", audio, "audio/wav")}
+        )
+        assert response.status_code == 200, response.text
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert run["origin"] == "panel_audio"
+        assert run["transcript"] == "今天天气真好。"
+        assert run["input"]["duration_s"] == pytest.approx(0.25, abs=0.01)
+        assert run["input"]["size_bytes"] == len(audio)
+        fetched = client.get(run["input"]["audio_url"])
+        assert fetched.status_code == 200 and fetched.content == audio
+        assert tts.texts == ["好的"]
+
+
+def test_input_validation(tmp_path):
+    store = make_store(tmp_path)
+    app = make_app(store)
+    with TestClient(app) as client:
+        assert client.post("/api/pipeline/text", json={"text": "   "}).status_code == 400
+        assert client.post("/api/pipeline/text", json={}).status_code == 400
+        assert (
+            client.post(
+                "/api/pipeline/audio", files={"file": ("empty.wav", b"", "audio/wav")}
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/pipeline/audio",
+                files={"file": ("clip.bin", b"data", "application/octet-stream")},
+            ).status_code
+            == 400
+        )
+
+        too_long = store.update({"pipeline": {"max_text_chars": 100}})
+        app.state.manager._config = too_long
+        response = client.post("/api/pipeline/text", json={"text": "x" * 101})
+        assert response.status_code == 400
+
+
+def test_failure_is_attributed_to_its_stage(tmp_path):
+    store = make_store(tmp_path)
+    app = make_app(store, {"llm": FakeLLM(error=AdapterError("LLM exploded"))})
+    with TestClient(app) as client:
+        queued = client.post("/api/pipeline/text", json={"text": "hi"}).json()["run"]
+        run = wait_for_run(client, queued["id"])
+        assert run["status"] == "failed"
+        assert "LLM exploded" in run["error"]
+        stages = {stage["key"]: stage for stage in run["stages"]}
+        assert stages["asr"]["status"] == "skipped"
+        assert stages["llm"]["status"] == "failed"
+        assert "LLM exploded" in stages["llm"]["error"]
+        assert stages["tts"]["status"] == "pending"
+        assert run["output_audio_url"] is None
+        assert client.get(f"/api/runs/{queued['id']}/audio").status_code == 404
+
+
+def test_disabled_module_fails_at_its_stage(tmp_path):
+    store = make_store(tmp_path)
+    app = make_app(store)
+    app.state.manager._config["modules"]["tts"]["enabled"] = False
+    with TestClient(app) as client:
+        queued = client.post("/api/pipeline/text", json={"text": "hi"}).json()["run"]
+        run = wait_for_run(client, queued["id"])
+        assert run["status"] == "failed"
+        assert run["error"] == "TTS module is disabled"
+        stages = {stage["key"]: stage["status"] for stage in run["stages"]}
+        assert stages["llm"] == "done"
+        assert stages["tts"] == "failed"
+
+
+def test_runs_are_serialized(tmp_path):
+    store = make_store(tmp_path)
+    llm = SerialLLM()
+    app = make_app(store, {"llm": llm})
+    with TestClient(app) as client:
+        first = client.post("/api/pipeline/text", json={"text": "one"}).json()["run"]
+        second = client.post("/api/pipeline/text", json={"text": "two"}).json()["run"]
+        assert wait_for_run(client, first["id"])["status"] == "succeeded"
+        assert wait_for_run(client, second["id"])["status"] == "succeeded"
+        assert llm.max_active == 1
+
+
+def test_run_retention_prunes_older_runs(tmp_path):
+    store = make_store(tmp_path, pipeline={"retain_runs": 1})
+    app = make_app(store, {"llm": FakeLLM(content="ok")})
+    with TestClient(app) as client:
+        first = client.post("/api/pipeline/text", json={"text": "one"}).json()["run"]["id"]
+        second = client.post("/api/pipeline/text", json={"text": "two"}).json()["run"]["id"]
+        deadline = time.monotonic() + 5.0
+        listing = None
+        while time.monotonic() < deadline:
+            listing = client.get("/api/runs").json()
+            if listing["summary"]["active"] == 0 and len(listing["runs"]) == 1:
+                break
+            time.sleep(0.02)
+        assert listing is not None
+        assert [run["id"] for run in listing["runs"]] == [second]
+        assert listing["summary"]["total"] == 1
+        assert client.get(f"/api/runs/{first}").status_code == 404
+
+
+def test_watcher_receives_and_enqueues_recordings(tmp_path):
+    store = make_store(tmp_path, wake_kind="kws", wake_enabled=True)
+    wake = FakeWake()
+    asr = FakeASR(text="你好小智，测试开始")
+    tts = FakeTTS()
+    app = make_app(
+        store,
+        {"wake": wake, "asr": asr, "llm": FakeLLM(content="收到"), "tts": tts},
+    )
+    with TestClient(app) as client:
+        deadline = time.monotonic() + 5.0
+        run = None
+        while time.monotonic() < deadline:
+            runs = client.get("/api/runs").json()["runs"]
+            if runs:
+                run = wait_for_run(client, runs[0]["id"])
+                break
+            time.sleep(0.05)
+        assert run is not None, "watcher did not enqueue a recording"
+        assert run["status"] == "succeeded", run
+        assert run["origin"] == "kws"
+        assert run["input"]["recording"] == {"id": "rec-1"}
+        assert run["transcript"] == "测试开始"
+        assert wake.baseline_calls == 1
+        assert wake.poll_cursors[0] == 5
+
+        watcher = client.get("/api/status").json()["watcher"]
+        assert watcher["state"] == "watching"
+        assert watcher["cursor"] == 7
+        assert watcher["triggered"] == 1
+        assert watcher["last_error"] is None
+        assert watcher["last_poll_at"] is not None
+
+
+def test_access_token_guard(monkeypatch, tmp_path):
+    monkeypatch.setenv("SOULMATE_ACCESS_TOKEN", "secret-token")
+    store = make_store(tmp_path)
+    app = make_app(store)
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/config").status_code == 401
+        assert client.get("/api/config", headers={"X-SoulMate-Token": "wrong"}).status_code == 401
+        authorized = client.get("/api/config", headers={"X-SoulMate-Token": "secret-token"})
+        assert authorized.status_code == 200
+        assert authorized.json()["auth_required"] is True
+        assert client.get("/").status_code == 200
+        assert client.get("/static/app.js").status_code == 200
+
+
+def test_config_hot_switch_through_api(tmp_path):
+    store = make_store(tmp_path)
+    app = make_app(store)
+    with TestClient(app) as client:
+        response = client.put("/api/config", json={"pipeline": {"retain_runs": 7}})
+        assert response.status_code == 200, response.text
+        assert store.config["pipeline"]["retain_runs"] == 7
+        assert app.state.manager._config["pipeline"]["retain_runs"] == 7
+
+        response = client.put(
+            "/api/config",
+            json={
+                "modules": {
+                    "asr": {
+                        "kind": "openai_asr",
+                        "base_url": "http://127.0.0.1:9999/v1",
+                    }
+                }
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert store.config["modules"]["asr"]["kind"] == "openai_asr"
+        assert app.state.manager.adapter("asr").kind == "openai_asr"
+
+        assert client.put("/api/config", json={"modules": {"nope": {}}}).status_code == 400
+        assert store.config["modules"]["asr"]["kind"] == "openai_asr"

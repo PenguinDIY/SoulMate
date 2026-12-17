@@ -1,0 +1,255 @@
+# SoulMate
+
+SoulMate 是一个**本地优先的模块化语音对话中枢**。它不实现唤醒、语音识别、大模型对话或语音合成，而是通过 HTTP 把四个独立的 PenguinDIY 项目——KWS、ASR、Animus、CosyVoice——接成一条完整链路，并以浏览器面板提供适配器热切换、模块健康检查和运行记录。它适合在本机把“唤醒 → 识别 → 带人格与记忆的回复 → 语音回答”的闭环跑起来，同时保留每个环节独立启动、替换和排查的自由。
+
+## 一眼看懂
+
+- 面板与 API：`http://127.0.0.1:8787`，用 `python -m soulmate` 启动
+- 四个角色：唤醒 `wake` → 转写 `asr` → 对话 `llm` → 合成 `tts`
+- 四个默认端口：KWS `50020`、ASR `50010`、Animus `7788`、CosyVoice `50000`
+- 四个服务是独立项目，不在本仓库内；SoulMate 不加载它们的模型
+- 本地数据默认写入 `./data`；`data/config.json` 保存模块配置和密钥
+
+## 语音链路
+
+```text
+麦克风 → KWS（50020：唤醒词、声纹校验、录音）
+       → ASR（50010：录音转写）
+       → [剥离开头唤醒词]
+       → Animus（7788：对话、人格、长期记忆，SSE）
+       → [清理 Markdown/表情（可选）]
+       → CosyVoice（50000：已保存音色合成 WAV）
+       → 回复文本 + 音频
+```
+
+KWS 监听器会自动拿到通过校验的录音；面板也可以上传音频或直接输入文本。音频入口从 ASR 开始，文本入口直接从 Animus 开始，两者随后都进入 CosyVoice。四个服务各用独立进程；SoulMate 负责路由、阶段编排、配置和记录，服务故障会被归属到具体阶段。同一时刻只有一轮运行经过 ASR → Animus → CosyVoice，由运行锁串行化（见 [docs/architecture.md](docs/architecture.md)）。
+
+浏览器播放音频可能受自动播放策略限制：面板的“自动播放回复”可靠工作的前提是用户已与页面发生过交互。第一次使用时点击页面或手动播放一次。
+
+## 模块与适配器
+
+每个角色都有可切换的适配器；默认对接 PenguinDIY 本地服务，另一种是对接 OpenAI 协议兼容的服务。
+
+| 角色 | 默认 kind / 服务 | 默认地址 | 其他 kind | 说明 |
+| --- | --- | --- | --- | --- |
+| `wake` | `kws`（KWS） | `http://127.0.0.1:50020` | `manual` | KWS 唤醒、声纹、录音；`manual` 只用面板输入，不监听 |
+| `asr` | `asr`（ASR） | `http://127.0.0.1:50010` | `openai_asr` | 本地 ASR 用 `/v1/audio/transcriptions`；OpenAI 类型基地址需含 `/v1` |
+| `llm` | `animus`（Animus） | `http://127.0.0.1:7788` | `openai_llm` | Animus 支持 SSE、人格与长期记忆；OpenAI 类型用 `/chat/completions` |
+| `tts` | `cosyvoice`（CosyVoice） | `http://127.0.0.1:50000` | `openai_tts` | CosyVoice 需要已保存音色；OpenAI 类型用 `/audio/speech` |
+
+在面板保存模块设置后，SoulMate 在进程内重建适配器并重启 KWS 监听器，不需要重启 SoulMate 进程。
+
+## 仓库结构
+
+```text
+SoulMate/
+├─ soulmate/
+│  ├─ __main__.py      # CLI：python -m soulmate
+│  ├─ app.py           # FastAPI 路由、鉴权中间件、静态面板
+│  ├─ config.py        # 配置规范化、校验、脱敏、原子写入
+│  ├─ pipeline.py      # 适配器生命周期、运行队列、KWS 监听器、持久化
+│  ├─ audio.py         # 唤醒词剥离、TTS 文本清理、音频扩展名/时长
+│  ├─ adapters/        # base.py + wake.py/asr.py/llm.py/tts.py + __init__.py 注册表
+│  └─ web/             # 原生 HTML/CSS/JS 面板与 logo.svg
+├─ tests/              # pytest
+├─ scripts/            # 启动辅助脚本
+├─ docs/architecture.md
+├─ requirements.txt / pyproject.toml / .env.example / LICENSE
+```
+
+## 安装与启动
+
+准备 Python 3.10+；四个服务各自可用的环境（KWS、ASR、CosyVoice 为 Python，Animus 为 Node.js）；以及支持麦克风和 `fetch` 的现代浏览器。SoulMate 本身不需要 GPU，GPU 由下游服务使用。不要将下游服务的依赖装进 SoulMate 的虚拟环境。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1          # Linux/macOS：source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+`requirements.txt` 包含 `fastapi`、`uvicorn`、`httpx`、`python-multipart`、`python-dotenv` 和 `pytest`。
+
+先按各项目自己的说明启动四个独立服务，并在另一个终端保持运行，确认健康检查：
+
+| 服务 | 端口 | 健康地址 |
+| --- | --- | --- |
+| KWS | `50020` | `http://127.0.0.1:50020/health` |
+| ASR | `50010` | `http://127.0.0.1:50010/health` |
+| Animus | `7788` | `http://127.0.0.1:7788/api/health` |
+| CosyVoice | `50000` | `http://127.0.0.1:50000/api/health` |
+
+若服务在别的端口，启动后在面板“模块管理”里改对应的 `base_url` 即可；Animus 的测试实例也可能在 `17788` 等端口，不需要改 SoulMate 代码。然后在仓库根目录启动：
+
+```powershell
+python -m soulmate
+```
+
+打开 `http://127.0.0.1:8787`。参数：`--host`（默认 `.env` 的 `127.0.0.1`）、`--port`（默认 `8787`）、`--open`（自动开浏览器）、`--version`。看到 `SoulMate 0.1.0 -> http://127.0.0.1:8787` 即启动成功。
+
+也可以使用辅助脚本（脚本会自动使用 `.venv`，找不到时回退到系统 `python`）：
+
+**Windows 双击启动**：双击仓库根目录的 [`start.bat`](start.bat)。它会启动 SoulMate、自动打开浏览器，并在启动失败时停住窗口显示错误，不会一闪而过。在终端里也可以带参数运行它：
+
+```powershell
+.\start.bat --port 8788          # 带参数时不自动开浏览器
+.\start.bat --port 8788 --open
+```
+
+PowerShell / Linux 脚本：
+
+```powershell
+.\scripts\start.ps1                 # 使用默认 127.0.0.1:8787
+.\scripts\start.ps1 -Port 8788 -Open
+```
+
+如果系统执行策略禁止运行本地脚本，可用：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 8788
+```
+
+```bash
+./scripts/start.sh                  # Linux/macOS；首次使用前可执行 chmod +x scripts/start.sh
+./scripts/start.sh --port 8788 --open
+```
+
+即使四个下游服务还没启动，SoulMate 面板也能打开；总览会显示模块离线，语音链路要等对应服务就绪后才能跑通。
+
+## `.env` 配置
+
+`python -m soulmate` 会自动加载 `.env`。先复制样例（PowerShell：`Copy-Item .env.example .env`；shell：`cp .env.example .env`）。
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `SOULMATE_HOST` | `127.0.0.1` | 默认监听地址；`--host` 优先 |
+| `SOULMATE_PORT` | `8787` | 默认监听端口；`--port` 优先 |
+| `SOULMATE_DATA_DIR` | `./data` | 配置、运行记录和音频根目录；相对路径按进程启动目录解析 |
+| `SOULMATE_ACCESS_TOKEN` | 空 | 设置后启用 API 访问令牌；修改后需重启 |
+| `SOULMATE_KWS_URL` | `http://127.0.0.1:50020` | 首次生成配置时的 KWS 地址 |
+| `SOULMATE_ASR_URL` | `http://127.0.0.1:50010` | 首次生成配置时的 ASR 地址 |
+| `SOULMATE_LLM_URL` | `http://127.0.0.1:7788` | 首次生成配置时的 Animus 地址 |
+| `SOULMATE_TTS_URL` | `http://127.0.0.1:50000` | 首次生成配置时的 CosyVoice 地址 |
+
+**四个 URL 只用于首次创建配置**。如果 `data/config.json` 已存在，后来改 `.env` 的 URL 不会覆盖它；请在面板改地址，或备份/移除配置文件后重新生成。
+
+## 面板导览
+
+- **总览**：四个模块的在线/离线/加载中/已停用状态、KWS 监听器状态、运行数量汇总与最近运行；顶部状态持续轮询。
+- **语音实验**：麦克风录音、上传音频、输入文字；勾选“自动播放回复”控制是否自动播放合成音频。运行中显示各阶段和流式回复，最近一次结果保留在页面上。
+- **模块管理**：分页配置四个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。保存后立即热切换。
+- **运行记录**：查看每次运行的来源、状态、输入、转写、流式与最终回复、各阶段耗时和错误；可播放输出音频、回看输入音频。若启用了令牌，可通过侧栏“访问令牌”重新输入（保存在浏览器 `localStorage`）。
+
+## 配置详解
+
+### KWS（唤醒）
+
+适配器选项：`poll_interval`（默认 `1.2` 秒，`0.5`–`10.0`）、`strip_wake_word`（默认开启）、`wake_words`（唤醒词列表，换行或逗号分隔，默认含“你好小智”）。
+
+“模块管理 → 唤醒”的远端卡片可读写 KWS 的 `speaker_threshold`（**命令段**声纹余弦阈值，KWS 默认 `0.45`）、`wake_threshold`（**唤醒段**声纹余弦阈值，KWS 默认 `0.40`）以及 `auto_transcribe`（KWS 保存录音后是否自行转写）。远端更新只接受这三个字段，其它键返回 400；唤醒词关键词命中阈值（KWS 的 `kws.keywords_threshold`，默认 `0.25`）属于 KWS 自己的设置，不是声纹阈值，也不在 SoulMate 的远端字段中，请在 KWS WebUI 调整。SoulMate 管线始终会对收到的录音执行自己的 ASR 阶段，`auto_transcribe` 只影响 KWS 侧行为。
+
+声纹需要先在 KWS 中注册说话人（enrollment）并保留至少一个 profile。若 KWS 开启 `require_enrollment` 或 `verify_wake_word`，没有可用声纹时录音可能不会通过校验，SoulMate 也不会收到可处理的 `recording_saved` 事件。
+
+**唤醒词剥离**（`soulmate/audio.py` 的 `strip_wake_prefix`）：只在转写**开头**匹配，不删句中出现的词；比较时忽略空白和 Unicode 标点，所以唤醒词内部的标点/空格、以及开头的标点均可容忍，例如 `你好，小智！今天……` 会剥成 `今天……`；大小写不敏感，唤醒词按长度从长到短匹配，成功后移除前缀及其后紧跟的空白/标点。它不做同音字纠正或模糊匹配（如 ASR 把“小智”写成“小志”通常不匹配），请同时核对 KWS 的唤醒词和 SoulMate 的 `wake_words`。
+
+### ASR（语音识别）
+
+选项：`model`（传给 ASR，默认 `sensevoice`）、`language`（`auto`/`zh`/`en`/`yue`/`ja`/`ko`，`auto` 不发送语言字段）、`response_format`（`verbose_json` 默认，或 `json`）、`timeout_seconds`（默认 `120` 秒，`10`–`600`）。本地 `asr` 请求 `POST /v1/audio/transcriptions`；`openai_asr` 的基地址须包含 `/v1`，请求 `POST /audio/transcriptions`。健康检查分别使用 `/health` 和 `/models`；模型加载期间模块可能返回 `loading`，此时尚未就绪。
+
+### Animus（对话）
+
+选项：`session_mode`（`latest` 默认，先读 Animus 会话列表并把最新一条的 `sessionId` 随消息发送以延续上下文；`new` 每轮不携带会话 ID）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。远端卡片读取 `/api/providers`（provider、默认 provider/model、推理档位、协议）、`/api/personas` 与 `/api/persona`（人格预设、当前人格及内容）、`/api/sessions`（最近会话，最多展示 20 条）。可执行“切换人格”“设为默认模型”“重置最新会话”。厂商的 API Key、base URL 等由上游 Animus 维护，SoulMate 不保存；每次运行的 `session_id` 会记入结果。聊天走 `POST /api/chat`（SSE），解析 `meta`、`delta`、`reasoning`、`done`、`error`、`state`、`memory` 等事件。
+
+### CosyVoice（语音合成）
+
+使用前必须先在 **CosyVoice 自身 WebUI 保存至少一个音色**；SoulMate 不提供创建音色的接口。选项：`voice`（已保存音色名；留空则自动使用 `/api/voices` 返回的第一个音色，没有保存音色时 TTS 阶段失败并提示先保存）、`speed`（默认 `1.0`，`0.5`–`2.0`）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。`cosyvoice` 请求 `POST /api/tts`，发送 `text`、`spk`、`speed`、`format: "wav"`、`stream: false`，并校验响应以 RIFF 开头；健康检查/音色列表使用 `/api/health`、`/api/voices`。也可选 `openai_tts`：额外有 `model` 选项，使用 `/audio/speech`，同样要求 WAV。
+
+若管线的 `clean_tts_text` 开启，合成前会移除代码块、HTML、URL、Markdown 图片/链接语法、强调符号和 emoji；原始回复仍原样写入运行记录。
+
+### 管线参数
+
+| 参数 | 默认 | 范围 | 作用 |
+| --- | --- | --- | --- |
+| `retain_runs` | `100` | 1–1000 | 最多保留的运行数；超出后从最旧已完成/失败运行起删除，并清理对应音频 |
+| `clean_tts_text` | `true` | 布尔 | 合成前清理 Markdown、HTML、URL 和 emoji |
+| `max_audio_mb` | `30` | 1–200 | 单次上传或 KWS 录音大小上限 |
+| `max_text_chars` | `8000` | 100–20000 | 文本输入字符上限 |
+
+## KWS 监听器与游标
+
+1. 仅当 `wake` 启用且适配器为 `kws`（`supports_watch`）时启动监听任务；`manual` 永不轮询。
+2. 启动时先取一次基线（读取 KWS 最新事件 ID），只处理比它更新的事件。**重启 SoulMate 或保存配置后不会补播启动前积压的旧录音**。
+3. 每轮用 `after=<cursor>&limit=200` 拉取事件，只处理 `type == "recording_saved"`、未被拒绝且带录音 ID 的事件，下载音频后交给管线；`triggered` 计数记录触发次数。
+4. 游标推进到本批最后一个事件 ID（无事件时用 `last_id`）；若 KWS 事件日志重置导致 `last_id < cursor`，则改为从 `0` 重新拉取。游标只存在于监听任务内存，不写入配置或数据库；监听器出错时等待后重试。
+5. 单条录音下载失败会记入 `last_error` 并继续处理其它事件，这一轮游标仍会推进，因此不会自动重试失败的旧录音。切换适配器、保存配置或停止服务会重建监听任务并从新基线开始，期间的录音也不会被补处理。
+
+`/api/status` 的 `watcher` 给出 `state`（`disabled`/`starting`/`watching`/`error`/`stopped`）、`cursor`、最后轮询/事件时间、最近错误和触发次数。
+
+## 数据保存在哪里
+
+默认 `./data`（可用 `SOULMATE_DATA_DIR` 改变）：
+
+```text
+data/
+├─ config.json                    # 完整配置（含 API Key，注意保护）
+├─ runs/<run-id>.json             # 阶段、文本、模型、用量、错误
+├─ audio/<run-id>.input.<ext>     # 上传或 KWS 的输入音频
+├─ audio/<run-id>.output.wav      # 合成回复
+└─ config.broken-<时间戳>.json     # 配置损坏时的自动备份（如发生）
+```
+
+`data/` 被 `.gitignore` 忽略。`config.json` 的 API Key 明文保存（写入后尝试设为仅当前用户可读），公共 API 只返回脱敏预览；运行记录中的内部文件名会在公开 API 中去掉，改用 `/api/runs/{id}/input` 与 `/api/runs/{id}/audio` 提供音频。服务重启时，仍为 `queued`/`running` 的运行会标记为失败；完成/失败运行按 `retain_runs` 清理，正在执行的不会被清理。
+
+## API 一览
+
+未启用令牌时本地面板可直接调用。`role` 取值为 `wake`、`asr`、`llm`、`tts`。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | SoulMate 存活检查，始终免鉴权 |
+| GET | `/api/config` | 读取脱敏配置、服务信息和 `auth_required` |
+| PUT | `/api/config` | 提交 `modules`/`pipeline` 更新；校验成功后写入并热切换 |
+| GET | `/api/adapters` | 四个角色的可用 kind、默认地址、`option_fields` 等面板元数据 |
+| GET | `/api/status` | 模块健康、KWS 监听状态和运行数量汇总 |
+| POST | `/api/modules/{role}/test` | 立即执行模块健康检查，返回延迟与详情 |
+| GET | `/api/modules/{role}/remote` | 读取远端信息（KWS 内核与阈值、Animus provider/人格/会话、CosyVoice 音色等） |
+| PUT | `/api/modules/wake/remote` | 更新 KWS 的 `speaker_threshold`、`wake_threshold`、`auto_transcribe` |
+| POST | `/api/modules/{role}/actions` | 远端动作：KWS `restart`/`enable`/`disable`；Animus `switch_persona`/`set_default_model`/`reset_latest_session` |
+| POST | `/api/pipeline/audio` | `multipart/form-data` 上传 `file`，创建从 ASR 开始的运行 |
+| POST | `/api/pipeline/text` | JSON `{"text": "你好"}`，跳过 ASR 创建运行 |
+| GET | `/api/runs?limit=50&offset=0` | 按时间倒序列出运行（`limit` 1–200）并返回汇总 |
+| GET | `/api/runs/{run_id}` | 单条运行（阶段、转写、回复、错误） |
+| GET | `/api/runs/{run_id}/audio` | 合成回复 WAV；未完成或不存在返回 404 |
+| GET | `/api/runs/{run_id}/input` | 输入音频；文本运行没有该文件 |
+| GET | `/api/docs` | Swagger UI；`/api/openapi.json` 为 OpenAPI 描述 |
+
+提交音频/文本会立即返回 `queued` 运行，执行在后台进行；面板通过 `/api/runs` 轮询最终状态。非法请求体或超范围参数返回 4xx。
+
+## 可选访问令牌
+
+设置非空 `SOULMATE_ACCESS_TOKEN` 并重启后启用 API 访问控制。客户端需在每个请求携带 `X-SoulMate-Token: <token>`。除 `/api/health`、`/api/docs`、`/api/openapi.json` 外，所有 `/api...` 路径都要求令牌。静态资源（`/`、`/index.html`、`/static/...`）不要求令牌，页面仍能打开，但 API 请求收到 401 后会弹出“需要访问令牌”；输入的令牌保存在浏览器 `localStorage`，换浏览器/退出后需重新输入。
+
+这是共享令牌，不是多用户账户或权限系统；它不加密 HTTP，也不保护静态页面内容。默认只监听 `127.0.0.1`；确需跨机访问时请设置令牌并放在可信网络或带 TLS 的反向代理后。
+
+## 测试与实机验证
+
+- `pytest` 已包含在 `requirements.txt`，测试位于 `tests/`。在仓库根运行 `python -m pytest -q`。当前 `tests/test_core.py` 的 19 项测试全部通过（2026-12-17 本地运行），覆盖配置默认值与校验、密钥脱敏/切换 kind 后保留密钥、损坏配置备份、音频辅助与唤醒词剥离、HTTP API 与元数据、文本/音频管线成功路径、输入校验、失败阶段归属、停用模块、串行执行、运行裁剪、KWS 监听器游标与录制入队，以及访问令牌保护。自动化测试不启动四个外部服务，也不能替代真实联调。
+- **2026-12-17 面板验证**：补齐并打通面板前端（此前 `app.js` 与样式尾部未装配完成），使用无头 Chrome 实际加载面板，验证了总览、语音实验、模块管理、运行记录四个视图、令牌弹窗、模块配置表单热切换与文本提交；无浏览器脚本错误。运行记录现在同时显示各阶段耗时、输出音频与输入音频回放。
+- **2026-12-16 实机验证记录**：四个真实本地服务同时启动并可用；文本输入走通 `Animus → CosyVoice`；使用 KWS 实际录制的音频走通 `KWS 录音 → ASR → Animus → CosyVoice`。相关运行均为 `succeeded`，可在面板“运行记录”或本地 `data/runs/` 查看（数据目录不入库）。
+
+## 故障排查
+
+| 现象 | 先检查 | 处理 |
+| --- | --- | --- |
+| CosyVoice 报没有保存音色 | `/api/voices` 是否为空；kind 是否为 `cosyvoice` | 在 CosyVoice WebUI 保存音色，面板选择该音色（或确认留空会自动选第一个）；核对 50000 端口 |
+| KWS 唤醒后没有新运行 | watcher 是否 `watching`、监听是否启用；KWS `/api/state` 的内核、唤醒词和声纹 profile | 切回 `kws` 并保存；在 KWS WebUI 注册声纹、检查唤醒词/阈值；确认有未被拒绝的 `recording_saved` 事件 |
+| 转写仍带唤醒词 | `wake_words` 与 KWS 唤醒词是否一致；录音是否包含唤醒词；转写是否以该词开头 | 对齐词表；必要时让 KWS 录音包含唤醒词；同音错字不会被去掉 |
+| 回复音频不自动播放 | “自动播放回复”开关和浏览器自动播放权限 | 勾选开关并与页面交互一次；仍被拦截时点击音频播放 |
+| 模块 loading/offline | 各服务健康地址、模型是否加载、`base_url` | 等模型加载完；核对下游日志和端口；SoulMate 本身无需重启 |
+| 改端口/地址不生效或冲突 | 是否改的是面板 `base_url`；8787 或下游端口是否被占用 | `.env` 四个 URL 只作首次配置；换 SoulMate 端口用 `--port`，换下游地址在面板改 |
+| 401 或保存失败 | 令牌是否正确保存；返回的错误；是否有运行在进行 | 用侧栏“访问令牌”重输，改 `.env` 后重启；400 多为地址/数值校验，保存需等待当前运行的串行锁 |
+
+## 许可与致谢
+
+SoulMate 以 MIT 许可发布，见 [LICENSE](LICENSE)；Copyright (c) 2026 PenguinDIY。四个被接入的模块是独立项目，不在本仓库中，使用前请查看各自 README 与许可证：[KWS](https://github.com/PenguinDIY/KWS)、[ASR](https://github.com/PenguinDIY/ASR)、[Animus](https://github.com/PenguinDIY/Animus)、[CosyVoice](https://github.com/PenguinDIY/CosyVoice)（本地部署分支；上游为 [QwenAudio/CosyVoice](https://github.com/QwenAudio/CosyVoice)）。
+
+SoulMate 使用 FastAPI、Uvicorn、HTTPX、python-dotenv、python-multipart、pytest 等开源依赖，各自遵循自己的许可证。SenseVoiceSmall、Fun-CosyVoice3、ERes2Net、Silero VAD 等模型或权重同样有各自的许可条款；本项目不包含也不重新分发这些模型权重。

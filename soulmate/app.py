@@ -1,0 +1,265 @@
+"""FastAPI application for the SoulMate modular voice hub."""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+
+from . import __version__
+from .adapters import ROLE_ORDER, role_metadata
+from .adapters.base import AdapterError
+from .config import SettingsStore
+from .pipeline import PipelineManager
+
+logger = logging.getLogger("soulmate.app")
+
+_MEDIA_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+}
+
+
+def _env_int(name: str, fallback: int) -> int:
+    try:
+        return int(os.getenv(name, str(fallback)))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def create_app(store: SettingsStore | None = None) -> FastAPI:
+    store = store or SettingsStore()
+    manager = PipelineManager(store)
+    web_dir = Path(__file__).resolve().parent / "web"
+    token = (os.getenv("SOULMATE_ACCESS_TOKEN") or "").strip()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await manager.start()
+        try:
+            yield
+        finally:
+            await manager.stop()
+
+    app = FastAPI(
+        title="SoulMate",
+        description="Modular voice chat hub: KWS -> ASR -> Animus -> CosyVoice.",
+        version=__version__,
+        docs_url="/api/docs",
+        openapi_url="/api/openapi.json",
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+    app.state.store = store
+    app.state.manager = manager
+    app.state.token = token
+
+    @app.middleware("http")
+    async def api_guard(request, call_next):
+        path = request.url.path
+        if token and path.startswith("/api") and path not in (
+            "/api/health",
+            "/api/docs",
+            "/api/openapi.json",
+        ):
+            provided = request.headers.get("x-soulmate-token") or ""
+            if not hmac.compare_digest(provided, token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "A valid X-SoulMate-Token header is required."},
+                )
+        response = await call_next(request)
+        if path.startswith("/api"):
+            response.headers["Cache-Control"] = "no-store"
+        elif path in ("/", "/index.html") or path.startswith("/static/"):
+            response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
+    def get_adapter(role: str):
+        if role not in ROLE_ORDER:
+            raise HTTPException(status_code=404, detail=f"Unknown module: {role}")
+        return manager.adapter(role)
+
+    @app.get("/api/health")
+    async def health():
+        return {"ok": True, "name": "SoulMate", "version": __version__}
+
+    @app.get("/api/config")
+    async def get_config():
+        return {
+            "config": store.public_config(),
+            "server": {
+                "host": os.getenv("SOULMATE_HOST", "127.0.0.1"),
+                "port": _env_int("SOULMATE_PORT", 8787),
+                "version": __version__,
+            },
+            "auth_required": bool(token),
+        }
+
+    @app.put("/api/config")
+    async def put_config(payload: dict[str, Any] = Body(...)):
+        try:
+            updated = store.update(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            await manager.apply_config(updated)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Could not apply configuration")
+            raise HTTPException(status_code=500, detail=f"Could not apply config: {exc}") from exc
+        return {"config": store.public_config()}
+
+    @app.get("/api/adapters")
+    async def adapters():
+        return {"roles": role_metadata()}
+
+    @app.post("/api/modules/{role}/test")
+    async def test_module(role: str):
+        get_adapter(role)
+        return {"module": await manager.test_module(role)}
+
+    @app.get("/api/modules/{role}/remote")
+    async def module_remote(role: str):
+        adapter = get_adapter(role)
+        try:
+            state = await adapter.remote_state()
+        except AdapterError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"role": role, "kind": adapter.kind, "base_url": adapter.base_url, **state}
+
+    @app.put("/api/modules/wake/remote")
+    async def update_wake_remote(payload: dict[str, Any] = Body(...)):
+        adapter = get_adapter("wake")
+        remote_update = getattr(adapter, "remote_update", None)
+        if not callable(remote_update):
+            raise HTTPException(
+                status_code=400, detail="Current wake adapter does not support remote settings."
+            )
+        try:
+            result = await remote_update(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except AdapterError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"remote": result}
+
+    @app.post("/api/modules/{role}/actions")
+    async def module_action(role: str, payload: dict[str, Any] = Body(...)):
+        adapter = get_adapter(role)
+        remote_action = getattr(adapter, "remote_action", None)
+        if not callable(remote_action):
+            raise HTTPException(
+                status_code=400, detail="Current adapter does not support remote actions."
+            )
+        try:
+            result = await remote_action(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except AdapterError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"remote": result}
+
+    @app.get("/api/status")
+    async def status():
+        return {
+            "modules": await manager.module_health(),
+            "watcher": manager.watcher_status(),
+            "summary": manager.summary(),
+        }
+
+    @app.post("/api/pipeline/audio")
+    async def pipeline_audio(file: UploadFile = File(...)):
+        data = await file.read()
+        try:
+            run = manager.submit_audio(
+                data,
+                file.filename or "audio.wav",
+                file.content_type or "application/octet-stream",
+                "panel_audio",
+                detail="Panel audio input",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"run": run}
+
+    @app.post("/api/pipeline/text")
+    async def pipeline_text(payload: dict[str, Any] = Body(...)):
+        try:
+            run = manager.submit_text(str(payload.get("text") or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"run": run}
+
+    @app.get("/api/runs")
+    async def list_runs(
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ):
+        return {"runs": manager.list_runs(limit, offset), "summary": manager.summary()}
+
+    @app.get("/api/runs/{run_id}")
+    async def get_run(run_id: str):
+        run = manager.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"run": run}
+
+    @app.get("/api/runs/{run_id}/audio")
+    async def run_audio(run_id: str):
+        path = manager.output_path(run_id)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="Output audio is not available")
+        return FileResponse(path, media_type="audio/wav", filename=f"soulmate-{run_id}.wav")
+
+    @app.get("/api/runs/{run_id}/input")
+    async def run_input(run_id: str):
+        path = manager.input_path(run_id)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="Input audio is not available")
+        return FileResponse(path, media_type=manager.input_media_type(run_id))
+
+    def web_file(asset_path: str) -> Path | None:
+        root = web_dir.resolve()
+        candidate = (root / asset_path).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
+    @app.get("/")
+    @app.get("/index.html")
+    async def index():
+        page = web_file("index.html")
+        if page is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "The web panel assets are missing."},
+            )
+        return FileResponse(
+            page, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"}
+        )
+
+    @app.get("/static/{asset_path:path}")
+    async def static_asset(asset_path: str):
+        page = web_file(asset_path)
+        if page is None:
+            raise HTTPException(status_code=404, detail="Asset not found")
+        media_type = _MEDIA_TYPES.get(page.suffix.lower(), "application/octet-stream")
+        return FileResponse(page, media_type=media_type)
+
+    return app
+
