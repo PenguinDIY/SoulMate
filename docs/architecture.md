@@ -12,7 +12,7 @@ SoulMate 是四个独立服务之间的**编排层**：KWS、ASR、Animus、Cosy
 | Animus | `http://127.0.0.1:7788` | 流式对话、Provider/模型、人格、会话与长期记忆 |
 | CosyVoice | `http://127.0.0.1:50000` | 已保存音色的 WAV 合成，音色列表 `/api/voices` |
 
-SoulMate 进程内主要有三块：`app.py`（FastAPI 与鉴权）、`SettingsStore`（配置）和 `PipelineManager`（适配器、运行、监听、存储）。HTTP 请求处理与后台运行共用同一个事件循环。所有下游调用由 `httpx.AsyncClient` 发出，适配器显式设置 `trust_env=False`，本地服务流量不经过系统代理。
+SoulMate 进程内主要有四块：`app.py`（FastAPI 与鉴权）、`SettingsStore`（配置）、`PipelineManager`（适配器、运行、监听、存储）和 `launcher.py`（本地模块启动命令与独立进程拉起）。HTTP 请求处理与后台运行共用同一个事件循环。所有下游调用由 `httpx.AsyncClient` 发出，适配器显式设置 `trust_env=False`，本地服务流量不经过系统代理。
 
 ## 请求生命周期
 
@@ -66,12 +66,24 @@ sequenceDiagram
 
 `wake.KWSWakeAdapter` 的 `remote_update()` 只接受 `speaker_threshold`、`wake_threshold`、`auto_transcribe`；`remote_action()` 支持 `restart`、`enable`、`disable`。Animus 的 `remote_state()` 汇总 `/api/providers`、`/api/personas`、`/api/persona`、`/api/sessions`；动作包括 `switch_persona`、`set_default_model`、`reset_latest_session`。CosyVoice 的 `remote_state()` 返回音色列表。`manual` 唤醒仅有健康检查，不实现轮询。
 
-适配器通过 `adapters/__init__.py` 的 `KINDS` 注册，并用 `ROLE_META` 提供角色标签和默认 kind。`role_metadata()` 根据类和 `option_fields()` 自动生成 `/api/adapters` 的元数据与面板表单结构。`create_adapter()` 是唯一按 `role + kind` 实例化适配器的入口。
+适配器通过 `adapters/__init__.py` 的 `KINDS` 注册，并用 `ROLE_META` 提供角色标签和默认 kind。`role_metadata()` 根据类和 `option_fields()` 自动生成 `/api/adapters` 的元数据与面板表单结构。`create_adapter()` 是唯一按 `role + kind` 实例化适配器的入口。每个 kind 的 metadata 还包含 `launch.supported`、`launch.project_hint`、`launch.host_supported`，供面板显示本地启动能力。
+
+## 本地模块启动
+
+模块配置除适配器 `kind`、`base_url`、`options` 外还有一个 `launch` 对象：`project_path`、`host`、`port`、`runtime_path`。`launcher.LAUNCH_SPECS` 为 `wake/kws`、`asr/asr`、`llm/animus`、`tts/cosyvoice` 四种本地 kind 声明项目标记文件、启动模式和路径提示；`build_launch_command()` 校验项目目录、标记文件、绑定地址和运行时，并生成具体命令：
+
+- KWS：PowerShell `scripts/start-kws.ps1 -HostAddress <host> -Port <port> -NoBrowser`；
+- ASR：PowerShell `scripts/start-asr.ps1 -HostAddress <host> -Port <port>`；
+- Animus：执行 `<runtime_path>/node src/server.js`，并用环境变量 `ANIMUS_HOST` / `ANIMUS_PORT` 设置绑定地址；`runtime_path` 留空时从 `PATH` 和常见安装目录查找 `node`；
+- CosyVoice：PowerShell `local/start-webui.ps1 -Port <port>`。上游脚本固定监听 `0.0.0.0`，`host` 只用于生成访问地址。
+
+`POST /api/modules/{role}/launch` 调用 `PipelineManager.launch_local_module()`，再交给 `launcher.launch_module()`。模块进程以脱离 SoulMate 生命周期的独立方式启动（Windows 使用 `CREATE_NO_WINDOW + CREATE_NEW_PROCESS_GROUP`，并在允许时尝试 `CREATE_BREAKAWAY_FROM_JOB` 脱离调用方的 job；POSIX 使用 `start_new_session`），stdout/stderr 直接重定向到 `data/logs/<role>.log`，不使用管道；SoulMate 只短暂持有 `Popen` 句柄并启动 daemon 线程回收退出状态，不保存停止/重启管理状态，也不会在 SoulMate 退出或配置热切换时主动终止它们。接口短暂等待后返回 `state`（`running`/`exited`）、PID、退出码、日志路径和日志尾部。`openai_*` 和 `manual` kind 不可本地启动。
 
 ## 配置：校验、脱敏与热切换
 
 - **加载与规范化**：`SettingsStore` 首次启动写入默认配置；已有文件经 `normalize_config()` 校验，加载时四个 role 之外的模块键会被忽略，`PUT` 更新时未知角色键则被拒绝；未知选项键被忽略，缺失字段使用默认值或当前值。每个 kind 的选项类型由 `OptionField` 声明并逐一校验：`text`/`textarea`、`boolean`（接受 true/false 等字符串）、`number`（范围与整数转换）、`select`、`list`（逗号/换行或数组）。非 `manual` 的 base URL 必须为 http/https；管线参数范围在 `DEFAULT_PIPELINE` 中固定（`retain_runs` 1–1000、`max_audio_mb` 1–200、`max_text_chars` 100–20000）。
 - **模块更新**：`_apply_module()` 在 kind 变化时按新 kind 重建默认选项并保留旧 `api_key`，在 kind 不变时以当前选项为底覆盖提交值；`api_key` 留空表示不变，`clear_api_key: true` 才清空。地址去掉尾斜杠。
+- **本地启动配置**：`_apply_module()` 同样合并校验 `launch`；没有 `launch` 的旧配置在加载时从 `base_url` 推导 `host`/`port` 并补全。`project_path` / `runtime_path` 只做字符串规范化，实际存在性和可启动性在启动时校验；`host` 必须是 IP 或主机名，`port` 为 1–65535。修改 `launch` 不会停止已启动的模块进程。
 - **写入**：配置先写 `config.json.tmp` 再原子替换，并尝试 `chmod 600`；解析失败时把旧文件改名为 `config.broken-<时间戳>.json`，再用默认配置继续启动。
 - **脱敏**：`public_config()` 移除真实 `api_key`，只返回 `has_api_key` 与 `api_key_preview`（少于 12 字符显示至多 8 个圆点，否则首 4 位 + `…` + 末 4 位）。
 - **热切换**：`PUT /api/config` 先调用 `store.update()` 保存，再调用 `manager.apply_config()`：预先构建全部新适配器 → 停止 KWS 监听器 → 等待运行锁 → 替换配置和适配器 → 关闭旧适配器 → 重新裁剪运行 → 启动监听器。因此新配置不会中断正在运行的一轮（它等锁释放），旧适配器也不会在仍有阶段使用时被关闭。配置持久化发生在应用之前；如果应用阶段抛错，HTTP 返回 500，文件中的值已是新配置。
@@ -176,4 +188,4 @@ class PiperTTSAdapter(BaseAdapter):
 
 ## 已知边界
 
-运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。
+运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘；本地项目启动只负责拉起独立进程，不提供停止/重启或进程状态跟踪，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。

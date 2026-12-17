@@ -1,6 +1,6 @@
 # SoulMate
 
-SoulMate 是一个**本地优先的模块化语音对话中枢**。它不实现唤醒、语音识别、大模型对话或语音合成，而是通过 HTTP 把四个独立的 PenguinDIY 项目——KWS、ASR、Animus、CosyVoice——接成一条完整链路，并以浏览器面板提供适配器热切换、模块健康检查和运行记录。它适合在本机把“唤醒 → 识别 → 带人格与记忆的回复 → 语音回答”的闭环跑起来，同时保留每个环节独立启动、替换和排查的自由。
+SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒、语音识别、大模型对话或语音合成，而是通过 HTTP 把四个独立的 PenguinDIY 项目——KWS、ASR、Animus、CosyVoice——接成一条完整链路，并以浏览器面板提供适配器热切换、模块健康检查和运行记录。它适合在本机把“唤醒 → 识别 → 带人格与记忆的回复 → 语音回答”的闭环跑起来，同时保留每个环节独立启动、替换和排查的自由。
 
 ## 一眼看懂
 
@@ -48,6 +48,7 @@ SoulMate/
 │  ├─ app.py           # FastAPI 路由、鉴权中间件、静态面板
 │  ├─ config.py        # 配置规范化、校验、脱敏、原子写入
 │  ├─ pipeline.py      # 适配器生命周期、运行队列、KWS 监听器、持久化
+│  ├─ launcher.py      # 本地模块启动命令、项目路径/绑定地址与独立进程拉起
 │  ├─ audio.py         # 唤醒词剥离、TTS 文本清理、音频扩展名/时长
 │  ├─ adapters/        # base.py + wake.py/asr.py/llm.py/tts.py + __init__.py 注册表
 │  └─ web/             # 原生 HTML/CSS/JS 面板与 logo.svg
@@ -136,7 +137,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 - **总览**：四个模块的在线/离线/加载中/已停用状态、KWS 监听器状态、运行数量汇总与最近运行；顶部状态持续轮询。
 - **语音实验**：麦克风录音、上传音频、输入文字；勾选“自动播放回复”控制是否自动播放合成音频。运行中显示各阶段和流式回复，最近一次结果保留在页面上。
-- **模块管理**：分页配置四个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。保存后立即热切换。
+- **模块管理**：分页配置四个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程。保存后立即热切换。
 - **运行记录**：查看每次运行的来源、状态、输入、转写、流式与最终回复、各阶段耗时和错误；可播放输出音频、回看输入音频。若启用了令牌，可通过侧栏“访问令牌”重新输入（保存在浏览器 `localStorage`）。
 
 ## 配置详解
@@ -174,6 +175,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 | `max_audio_mb` | `30` | 1–200 | 单次上传或 KWS 录音大小上限 |
 | `max_text_chars` | `8000` | 100–20000 | 文本输入字符上限 |
 
+## 本地模块启动
+
+模块管理除了配置 HTTP 适配器，还可以记录每个本地模块项目的路径，并从面板直接拉起它们的独立进程（只有以下本地 kind 可用）。
+
+| 角色 / kind | 项目路径应为 | 使用的启动方式 |
+| --- | --- | --- |
+| `wake` / `kws` | KWS 仓库根目录 | `scripts/start-kws.ps1 -HostAddress <ip> -Port <port> -NoBrowser` |
+| `asr` / `asr` | ASR 仓库根目录 | `scripts/start-asr.ps1 -HostAddress <ip> -Port <port>` |
+| `llm` / `animus` | Animus 仓库根目录 | `node src/server.js`，通过 `ANIMUS_HOST` / `ANIMUS_PORT` 设置绑定地址 |
+| `tts` / `cosyvoice` | CosyVoice 仓库根目录 | `local/start-webui.ps1 -Port <port>` |
+
+每个模块的 `launch` 配置包含：
+
+- `project_path`：项目仓库根目录（应包含上表所列启动脚本 / 入口文件）；
+- `host` / `port`：启动时绑定的 IP 和端口，默认从 `base_url` 推导；在面板里修改这两个值会自动同步 Base URL；
+- `runtime_path`：可选，指定运行时。Animus 需要 Node.js，如果系统 `PATH` 中没有 `node`，填入 `node.exe` 的完整路径；KWS / ASR / CosyVoice 的启动脚本会自行寻找 Python，通常留空。
+
+点击“启动本地模块”时，面板会先保存当前模块配置，然后以**独立进程**拉起该项目：SoulMate 只负责拉起，不跟踪、不主动停止，也不提供停止/重启控制；重启或配置热切换不会终止已经启动的模块，被外部进程管理器整棵进程树强制结束时除外。启动输出写入 `data/logs/<role>.log`。启动后用“测试连接”或模块状态查看服务是否就绪，必要时直接查看日志文件。KWS / ASR / CosyVoice 的启动方式依赖 PowerShell，Animus 依赖 Node.js；`openai_*` 适配器没有本地项目，不能从这里启动。修改启动配置不会自动停止已经运行的模块进程，需要自行停止旧进程后再启动。CosyVoice 的启动脚本固定监听 `0.0.0.0`，绑定 IP 仅用于同步 Base URL。
+
 ## KWS 监听器与游标
 
 1. 仅当 `wake` 启用且适配器为 `kws`（`supports_watch`）时启动监听任务；`manual` 永不轮询。
@@ -194,6 +214,7 @@ data/
 ├─ runs/<run-id>.json             # 阶段、文本、模型、用量、错误
 ├─ audio/<run-id>.input.<ext>     # 上传或 KWS 的输入音频
 ├─ audio/<run-id>.output.wav      # 合成回复
+├─ logs/<role>.log                 # 本地模块独立进程的启动日志
 └─ config.broken-<时间戳>.json     # 配置损坏时的自动备份（如发生）
 ```
 
@@ -208,12 +229,13 @@ data/
 | GET | `/api/health` | SoulMate 存活检查，始终免鉴权 |
 | GET | `/api/config` | 读取脱敏配置、服务信息和 `auth_required` |
 | PUT | `/api/config` | 提交 `modules`/`pipeline` 更新；校验成功后写入并热切换 |
-| GET | `/api/adapters` | 四个角色的可用 kind、默认地址、`option_fields` 等面板元数据 |
+| GET | `/api/adapters` | 四个角色的可用 kind、默认地址、`option_fields`、是否支持本地启动等面板元数据 |
 | GET | `/api/status` | 模块健康、KWS 监听状态和运行数量汇总 |
 | POST | `/api/modules/{role}/test` | 立即执行模块健康检查，返回延迟与详情 |
 | GET | `/api/modules/{role}/remote` | 读取远端信息（KWS 内核与阈值、Animus provider/人格/会话、CosyVoice 音色等） |
 | PUT | `/api/modules/wake/remote` | 更新 KWS 的 `speaker_threshold`、`wake_threshold`、`auto_transcribe` |
 | POST | `/api/modules/{role}/actions` | 远端动作：KWS `restart`/`enable`/`disable`；Animus `switch_persona`/`set_default_model`/`reset_latest_session` |
+| POST | `/api/modules/{role}/launch` | 按当前已保存的模块配置拉起本地项目为独立进程，返回 PID、日志路径与启动结果；不支持或路径/运行时错误返回 400 |
 | POST | `/api/pipeline/audio` | `multipart/form-data` 上传 `file`，创建从 ASR 开始的运行 |
 | POST | `/api/pipeline/text` | JSON `{"text": "你好"}`，跳过 ASR 创建运行 |
 | GET | `/api/runs?limit=50&offset=0` | 按时间倒序列出运行（`limit` 1–200）并返回汇总 |
@@ -232,8 +254,9 @@ data/
 
 ## 测试与实机验证
 
-- `pytest` 已包含在 `requirements.txt`，测试位于 `tests/`。在仓库根运行 `python -m pytest -q`。当前 `tests/test_core.py` 的 19 项测试全部通过（2026-12-17 本地运行），覆盖配置默认值与校验、密钥脱敏/切换 kind 后保留密钥、损坏配置备份、音频辅助与唤醒词剥离、HTTP API 与元数据、文本/音频管线成功路径、输入校验、失败阶段归属、停用模块、串行执行、运行裁剪、KWS 监听器游标与录制入队，以及访问令牌保护。自动化测试不启动四个外部服务，也不能替代真实联调。
+- `pytest` 已包含在 `requirements.txt`，测试位于 `tests/`。在仓库根运行 `python -m pytest -q`。当前 `tests/test_core.py` 的 23 项测试全部通过（2026-12-18 本地运行），覆盖配置默认值/校验/脱敏/损坏备份、音频辅助与唤醒词剥离、HTTP API 与元数据、文本/音频管线成功路径、输入校验、失败阶段归属、停用模块、串行执行、运行裁剪、KWS 监听器游标与录制入队、访问令牌保护，以及本地启动配置迁移、启动命令构建、独立进程日志与 `/launch` 接口校验。自动化测试不启动四个外部服务，也不能替代真实联调。
 - **2026-12-17 面板验证**：补齐并打通面板前端（此前 `app.js` 与样式尾部未装配完成），使用无头 Chrome 实际加载面板，验证了总览、语音实验、模块管理、运行记录四个视图、令牌弹窗、模块配置表单热切换与文本提交；无浏览器脚本错误。运行记录现在同时显示各阶段耗时、输出音频与输入音频回放。
+- **2026-12-18 本地启动验证**：使用隔离数据目录和一个示例 ASR 项目验证了模块管理页的本地启动区域：项目路径/绑定地址/运行时字段、修改绑定端口时自动同步 Base URL、点击“启动本地模块”后拉起独立进程并显示 PID、日志路径与日志尾部；期间无浏览器脚本错误。
 - **2026-12-16 实机验证记录**：四个真实本地服务同时启动并可用；文本输入走通 `Animus → CosyVoice`；使用 KWS 实际录制的音频走通 `KWS 录音 → ASR → Animus → CosyVoice`。相关运行均为 `succeeded`，可在面板“运行记录”或本地 `data/runs/` 查看（数据目录不入库）。
 
 ## 故障排查

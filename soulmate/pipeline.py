@@ -16,6 +16,7 @@ from .adapters import ROLE_ORDER, create_adapter
 from .adapters.base import BaseAdapter, _short
 from .audio import audio_extension, clean_for_speech, strip_wake_prefix, wav_duration
 from .config import SettingsStore
+from .launcher import LaunchError, launch_module, launch_spec
 
 logger = logging.getLogger("soulmate.pipeline")
 
@@ -355,6 +356,14 @@ class PipelineManager:
             "base_url": adapter.base_url,
             **health.as_dict(),
         }
+
+    def launch_local_module(self, role: str) -> dict[str, Any]:
+        """Start the module project as a detached, independent process."""
+        module = copy.deepcopy(self._config["modules"][role])
+        spec = launch_spec(role, str(module.get("kind") or ""))
+        if spec is None:
+            raise LaunchError("This module kind does not support local launching")
+        return launch_module(role, module, self.data_dir / "logs")
 
     @staticmethod
     def _new_run_id() -> str:

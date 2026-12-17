@@ -22,7 +22,7 @@
   const state = {
     view: 'overview', config: null, adapters: null, server: null, status: null,
     runs: [], runsSummary: null, selectedRole: 'wake', drafts: {}, remote: {},
-    remoteErrors: {}, activeRun: null, activeTimer: null, seenKws: new Set(),
+    remoteErrors: {}, moduleLaunch: {}, moduleLaunchErrors: {}, activeRun: null, activeTimer: null, seenKws: new Set(),
     seenRuns: new Set(), autoplayed: new Set(), mic: null, micTimer: null,
     recording: false, micStart: 0, runsSignature: '', loaded: false, autoPlay: false
   };
@@ -153,6 +153,7 @@
       enabled: module.enabled,
       base_url: module.base_url,
       options: clone(module.options || {}),
+      launch: clone(module.launch || {}),
       api_key: '',
       clear_api_key: false,
       has_api_key: module.has_api_key,
@@ -321,7 +322,7 @@ function pipelineHtml() {
     const watcherText = watcher.state === 'watching' ? '监听中' : ({ error: '异常', starting: '启动中', disabled: '未启用', stopped: '已停止' }[watcher.state] || '未监听');
     const recent = state.runs.slice(0, 3).map(runSummaryHtml).join('') || '<div class="empty-state"><p>还没有对话记录。</p></div>';
     $('#overview-content').innerHTML = `
-      <section class="hero"><div class="hero-inner"><span class="hero-kicker">● 四模块已接入 · 语音对话中枢</span><h2>把听见的，变成<em>回应</em>。</h2><p>KWS 负责听见，ASR 把语音变成文字，Animus 给出回应，CosyVoice 再把回应说给你听。四个项目保持独立，经 HTTP 边界连成一条链路。</p><div class="hero-actions"><button class="btn btn-primary" data-view="studio">开始对话</button><button class="btn btn-ghost" data-view="modules">管理四个模块</button></div></div></section>
+      <section class="hero"><div class="hero-inner"><span class="hero-kicker">● 四模块已接入 · 灵魂伴侣</span><h2>把听见的，变成<em>回应</em>。</h2><p>KWS 负责听见，ASR 把语音变成文字，Animus 给出回应，CosyVoice 再把回应说给你听。四个项目保持独立，经 HTTP 边界连成一条链路。</p><div class="hero-actions"><button class="btn btn-primary" data-view="studio">开始对话</button><button class="btn btn-ghost" data-view="modules">管理四个模块</button></div></div></section>
       <section class="card"><div class="card-head"><div><span class="eyebrow">PIPELINE</span><h2>一条链路，四次呼吸</h2></div><span class="tiny-badge">${Number(summary.total || 0)} 次运行</span></div><div class="pipeline-grid">${pipelineHtml()}</div></section>
       <div class="stat-row"><div class="stat-card"><div class="stat-value">${Number(summary.total || 0)}</div><div class="stat-label">累计运行</div></div><div class="stat-card"><div class="stat-value">${Number(summary.succeeded || 0)}</div><div class="stat-label">已完成</div></div><div class="stat-card"><div class="stat-value">${Number(summary.failed || 0)}</div><div class="stat-label">失败</div></div><div class="stat-card"><div class="stat-value">${Number(summary.active || 0)}</div><div class="stat-label">进行中</div></div></div>`;
     $('#overview-content').insertAdjacentHTML('beforeend', `<div class="overview-grid">
@@ -409,6 +410,10 @@ function renderModuleTabs() {
     const options = JSON.stringify(draft.options || {}, null, 2);
     const apiHint = draft.has_api_key ? `已保存：${esc(draft.api_key_preview || '')}。留空保持不变。` : '未设置。仅在反向代理要求鉴权时填写。';
     const manual = draft.kind === 'manual';
+    const launch = draft.launch || {};
+    const launchInfo = kind && kind.launch ? kind.launch : { supported: false, project_hint: '', host_supported: false };
+    const launchable = !!launchInfo.supported;
+    const launchNote = launchable && !launchInfo.host_supported ? '<div class="launch-note">该模块的启动脚本固定监听 0.0.0.0；绑定 IP 仅用于同步上面的服务地址。</div>' : '';
     const html = `
       <div class="module-head">
         <div><span class="eyebrow">MODULE / ${esc(role.toUpperCase())}</span><h2>${esc(meta.label)}</h2><p>${esc(meta.description)}</p></div>
@@ -448,8 +453,42 @@ function renderModuleTabs() {
           <span class="hint" id="module-dirty-hint"></span>
         </div>
         <div id="module-test-result" class="test-result" hidden></div>
+        <div class="launch-section">
+          <div class="launch-head">
+            <div><span class="eyebrow">LOCAL LAUNCH</span><h3>本地项目启动</h3></div>
+            <span class="tiny-badge">${launchable ? '可从此处启动项目' : '当前适配器不支持'}</span>
+          </div>
+          <div class="form-grid">
+            <div class="field is-full">
+              <span class="field-label">项目路径</span>
+              <input type="text" name="launch_project_path" value="${esc(launch.project_path || '')}" placeholder="${esc(launchable ? (launchInfo.project_hint || '项目根目录') : '当前适配器不支持本地启动')}" ${launchable ? '' : 'disabled'}>
+              <div class="help">${launchable ? '记录该模块项目的仓库根目录；启动时会使用该项目自带的启动脚本。' : '当前适配器没有对应的本地项目。'}</div>
+            </div>
+            <div class="field">
+              <span class="field-label">绑定 IP</span>
+              <input type="text" name="launch_host" value="${esc(launch.host || '127.0.0.1')}" data-launch-sync ${launchable ? '' : 'disabled'}>
+            </div>
+            <div class="field">
+              <span class="field-label">绑定端口</span>
+              <input type="number" name="launch_port" min="1" max="65535" value="${esc(launch.port ?? '')}" data-launch-sync ${launchable ? '' : 'disabled'}>
+            </div>
+            <div class="field is-full">
+              <span class="field-label">运行时路径（可选）</span>
+              <input type="text" name="launch_runtime_path" value="${esc(launch.runtime_path || '')}" placeholder="Animus 需要 Node.js；留空则从 PATH 查找 node" ${launchable ? '' : 'disabled'}>
+              <div class="help">KWS / ASR / CosyVoice 的启动脚本会自行寻找 Python；Animus 需要 Node.js，系统 PATH 中没有 node 时可填写 node.exe 的完整路径。</div>
+            </div>
+          </div>
+          ${launchNote}
+          <div class="module-actions">
+            <button class="btn btn-primary" type="button" id="module-start-btn" ${launchable ? '' : 'disabled'}>启动本地模块</button>
+            <span class="spacer"></span>
+            <span class="hint">独立进程 · SoulMate 只负责拉起</span>
+          </div>
+          <div class="process-status" id="module-launch-result"></div>
+        </div>
       </form>`;
     $('#module-form-wrap').innerHTML = html;
+    renderModuleLaunch();
   }
 
   function captureModuleForm(role) {
@@ -462,6 +501,11 @@ function renderModuleTabs() {
     draft.enabled = !!(field('enabled') && field('enabled').checked);
     draft.api_key = field('api_key') ? field('api_key').value : '';
     draft.clear_api_key = !!(field('clear_api_key') && field('clear_api_key').checked);
+    draft.launch = draft.launch || {};
+    if (field('launch_project_path')) draft.launch.project_path = field('launch_project_path').value.trim();
+    if (field('launch_host')) draft.launch.host = field('launch_host').value.trim();
+    if (field('launch_port')) draft.launch.port = Number(field('launch_port').value);
+    if (field('launch_runtime_path')) draft.launch.runtime_path = field('launch_runtime_path').value.trim();
     const optionsText = field('options_json') ? field('options_json').value : '{}';
     try {
       const parsed = JSON.parse(optionsText || '{}');
@@ -478,7 +522,7 @@ function renderModuleTabs() {
     captureModuleForm(role);
     const draft = state.drafts[role];
     if (!draft) return false;
-    const module = { kind: draft.kind, enabled: draft.enabled, base_url: draft.base_url, options: draft.options };
+    const module = { kind: draft.kind, enabled: draft.enabled, base_url: draft.base_url, options: draft.options, launch: draft.launch };
     if (draft.api_key) module.api_key = draft.api_key;
     if (draft.clear_api_key) module.clear_api_key = true;
     try {
@@ -621,6 +665,73 @@ function renderModuleTabs() {
         <div class="field"><label class="check-line"><input type="checkbox" name="clean_tts_text" ${p.clean_tts_text ? 'checked' : ''}><span>合成前清理 Markdown / HTML</span></label></div>
         <div class="field is-full"><button class="btn btn-primary" type="submit">保存管线偏好</button></div>
       </form>`;
+  }
+
+  function renderModuleLaunch() {
+    const role = state.selectedRole;
+    const box = $('#module-launch-result');
+    if (!box) return;
+    const draft = state.drafts[role];
+    const meta = draft ? kindMeta(role, draft.kind) : null;
+    const info = meta && meta.launch ? meta.launch : null;
+    const supported = !!(info && info.supported);
+    const startBtn = $('#module-start-btn');
+    if (startBtn) startBtn.disabled = !supported;
+    if (!supported) {
+      box.innerHTML = '<div class="launch-note">当前适配器不支持从 SoulMate 启动本地项目。</div>';
+      return;
+    }
+    const result = state.moduleLaunch ? state.moduleLaunch[role] : null;
+    const error = state.moduleLaunchErrors ? state.moduleLaunchErrors[role] : '';
+    if (!result) {
+      box.innerHTML = `<div class="launch-note">${esc(error || '尚未从 SoulMate 启动过该模块。启动后进程独立运行，SoulMate 只负责拉起。')}</div>`;
+      return;
+    }
+    const running = result.state === 'running';
+    const bits = [];
+    if (result.pid) bits.push('PID ' + result.pid);
+    if (result.exit_code != null) bits.push('退出码 ' + result.exit_code);
+    if (result.started_at) bits.push('启动于 ' + formatTime(result.started_at));
+    const logs = (result.log || []).slice(-20);
+    const badgeClass = running ? 'ok' : 'err';
+    box.innerHTML = `<div class="process-head"><span class="badge ${badgeClass}">${running ? '已拉起' : '已退出'}</span><span class="process-meta">${esc(bits.join(' · '))}</span></div>${error ? `<div class="error-banner">${esc(error)}</div>` : ''}<div class="launch-note">独立进程，SoulMate 只负责拉起，不跟踪也不主动停止。日志：<code>${esc(result.log_path || '')}</code></div>${logs.length ? `<pre class="process-log">${esc(logs.join('\n'))}</pre>` : ''}`;
+  }
+
+  async function launchModule() {
+    const role = state.selectedRole;
+    if (!(await saveModule(true))) return;
+    const draft = state.drafts[role];
+    const meta = draft ? kindMeta(role, draft.kind) : null;
+    if (!(meta && meta.launch && meta.launch.supported)) {
+      state.moduleLaunchErrors[role] = '当前适配器不支持从 SoulMate 启动本地项目';
+      renderModuleLaunch();
+      return;
+    }
+    const button = $('#module-start-btn');
+    if (button) { button.disabled = true; button.textContent = '启动中…'; }
+    try {
+      const data = await request(`/api/modules/${role}/launch`, { method: 'POST' });
+      state.moduleLaunch[role] = data.launch;
+      state.moduleLaunchErrors[role] = '';
+      if (data.launch && data.launch.state === 'exited') {
+        toast('模块进程启动后很快退出，请查看日志', 'error');
+      } else {
+        toast('已拉起独立模块进程，服务会在后台加载');
+      }
+      refreshStatus();
+    } catch (err) {
+      state.moduleLaunch[role] = null;
+      if (err.message !== '需要访问令牌') {
+        state.moduleLaunchErrors[role] = err.message;
+        toast(err.message, 'error');
+      }
+    } finally {
+      if (state.selectedRole === role) {
+        const currentButton = $('#module-start-btn');
+        if (currentButton) currentButton.textContent = '启动本地模块';
+        renderModuleLaunch();
+      }
+    }
   }
 
 function writeString(view, offset, text) {
@@ -890,6 +1001,7 @@ function onClick(event) {
     if (tab) { switchModule(tab.dataset.moduleTab); return; }
     if (event.target.closest('[data-retry-boot]')) { boot(); return; }
     if (event.target.closest('#module-test-btn')) { testModule(); return; }
+    if (event.target.closest('#module-start-btn')) { launchModule(); return; }
     const kernel = event.target.closest('[data-kernel-action]');
     if (kernel) { remoteAction('wake', { action: kernel.dataset.kernelAction }); return; }
     if (event.target.closest('#animus-switch-persona')) {
@@ -989,6 +1101,24 @@ async function onSubmit(event) {
       draft.clear_api_key = false;
       renderModuleForm();
       return;
+    }
+    if (target.matches('#module-form [data-launch-sync]')) {
+      const form = $('#module-form');
+      const role = state.selectedRole;
+      const draft = state.drafts[role];
+      const meta = draft ? kindMeta(role, draft.kind) : null;
+      if (form && meta && meta.launch && meta.launch.supported) {
+        const hostField = form.elements.namedItem('launch_host');
+        const portField = form.elements.namedItem('launch_port');
+        const baseField = form.elements.namedItem('base_url');
+        const hostText = hostField ? hostField.value.trim() : '';
+        const portText = portField ? portField.value.trim() : '';
+        if (baseField && hostText && portText) {
+          const connectHost = (hostText === '0.0.0.0' || hostText === '::') ? '127.0.0.1' : hostText;
+          const hostPart = connectHost.includes(':') && !connectHost.startsWith('[') ? '[' + connectHost + ']' : connectHost;
+          baseField.value = 'http://' + hostPart + ':' + portText;
+        }
+      }
     }
     if (target.closest('#module-form')) {
       const hint = $('#module-dirty-hint');

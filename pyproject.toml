@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "soulmate"
 version = "0.1.0"
-description = "SoulMate is a modular voice chat hub for KWS, ASR, Animus and CosyVoice."
+description = "SoulMate is a local-first modular soulmate for voice conversations using KWS, ASR, Animus and CosyVoice."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .adapters import ROLE_ORDER, adapter_class, default_module, default_options
+from .launcher import default_launch, normalize_launch
 
 logger = logging.getLogger("soulmate.config")
 
@@ -185,6 +186,10 @@ def _apply_module(role: str, current: dict[str, Any], incoming: Any) -> dict[str
     base_options = module["options"] if kind == current["kind"] else None
     module["options"] = _normalize_options(role, kind, options_raw, base=base_options)
     module["base_url"] = _normalize_base_url(module.get("base_url", ""), kind, f"{role}.base_url")
+    base_launch = current.get("launch")
+    if not isinstance(base_launch, dict):
+        base_launch = default_launch(role, module.get("base_url") or "")
+    module["launch"] = normalize_launch(role, incoming.get("launch"), base_launch)
     if incoming.get("clear_api_key"):
         module["api_key"] = ""
     elif isinstance(incoming.get("api_key"), str) and incoming["api_key"].strip():
@@ -205,6 +210,15 @@ def normalize_config(raw: Any) -> dict[str, Any]:
         incoming = modules_raw.get(role)
         if incoming is None:
             continue
+        if not isinstance(incoming, dict):
+            raise ValueError(f"{role} must be an object")
+        if "launch" not in incoming:
+            # Older config files have no launch block; derive host/port from base_url.
+            migrated = copy.deepcopy(incoming)
+            migrated["launch"] = default_launch(
+                role, migrated.get("base_url") or config["modules"][role]["base_url"]
+            )
+            incoming = migrated
         config["modules"][role] = _apply_module(role, config["modules"][role], incoming)
     config["pipeline"] = _normalize_pipeline(raw.get("pipeline"), config["pipeline"])
     return config

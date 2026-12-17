@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from ..launcher import default_launch, launch_spec
 from .asr import ASRAdapter, OpenAIASRAdapter
 from .base import AdapterError, BaseAdapter, HealthResult, OptionField
 from .llm import AnimusAdapter, OpenAILLMAdapter
@@ -78,12 +79,14 @@ def default_module(
     meta = ROLE_META[role]
     kind = kind or meta["default_kind"]
     cls = adapter_class(role, kind)
+    url = cls.default_base_url if base_url is None else base_url
     return {
         "kind": kind,
         "enabled": bool(enabled),
-        "base_url": cls.default_base_url if base_url is None else base_url,
+        "base_url": url,
         "api_key": api_key,
         "options": default_options(role, kind),
+        "launch": default_launch(role, url),
     }
 
 
@@ -93,6 +96,7 @@ def role_metadata() -> list[dict[str, Any]]:
         meta = ROLE_META[role]
         kinds = []
         for kind, cls in KINDS[role].items():
+            spec = launch_spec(role, kind)
             kinds.append(
                 {
                     "kind": kind,
@@ -101,6 +105,11 @@ def role_metadata() -> list[dict[str, Any]]:
                     "default_base_url": cls.default_base_url,
                     "supports_remote": cls.supports_remote,
                     "option_fields": [field.to_public() for field in cls.option_fields()],
+                    "launch": {
+                        "supported": spec is not None,
+                        "project_hint": spec.project_hint if spec else "",
+                        "host_supported": spec.host_supported if spec else False,
+                    },
                 }
             )
         roles.append(

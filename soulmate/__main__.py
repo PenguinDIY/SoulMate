@@ -17,7 +17,7 @@ from .app import create_app
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(
-        prog="soulmate", description="SoulMate modular voice chat hub"
+        prog="soulmate", description="SoulMate modular soulmate"
     )
     parser.add_argument("--host", default=os.getenv("SOULMATE_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("SOULMATE_PORT", "8787")))

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import sys
 import time
 import wave
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,7 +17,19 @@ from soulmate.adapters.base import ASRResult, AdapterError, HealthResult, LLMRes
 from soulmate.adapters.wake import ManualWakeAdapter, PollResult, WakeRecording
 from soulmate.app import create_app
 from soulmate.audio import audio_extension, clean_for_speech, strip_wake_prefix, wav_duration
-from soulmate.config import DEFAULT_PIPELINE, SettingsStore
+from soulmate.config import (
+    DEFAULT_PIPELINE,
+    SettingsStore,
+    default_config,
+    normalize_config,
+)
+from soulmate.launcher import (
+    LaunchCommand,
+    LaunchError,
+    build_launch_command,
+    launch_module,
+)
+import soulmate.launcher as launcher_module
 
 ROLES = ("wake", "asr", "llm", "tts")
 
@@ -377,6 +392,16 @@ def test_metadata_health_and_remote_endpoints(tmp_path):
         )
         assert language["type"] == "select"
         assert {choice["value"] for choice in language["choices"]} >= {"auto", "zh"}
+        asr_kind = next(kind for kind in by_role["asr"]["kinds"] if kind["kind"] == "asr")
+        assert asr_kind["launch"]["supported"] is True
+        assert "start-asr.ps1" in asr_kind["launch"]["project_hint"]
+        openai_asr = next(kind for kind in by_role["asr"]["kinds"] if kind["kind"] == "openai_asr")
+        assert openai_asr["launch"]["supported"] is False
+        cosyvoice = next(kind for kind in by_role["tts"]["kinds"] if kind["kind"] == "cosyvoice")
+        assert cosyvoice["launch"]["supported"] is True
+        assert cosyvoice["launch"]["host_supported"] is False
+        animus = next(kind for kind in by_role["llm"]["kinds"] if kind["kind"] == "animus")
+        assert animus["launch"]["supported"] is True
 
         config = client.get("/api/config").json()
         assert config["auth_required"] is False
@@ -627,3 +652,246 @@ def test_config_hot_switch_through_api(tmp_path):
 
         assert client.put("/api/config", json={"modules": {"nope": {}}}).status_code == 400
         assert store.config["modules"]["asr"]["kind"] == "openai_asr"
+
+
+# ---------- local project launching ----------
+
+
+def test_launch_config_defaults_migration_and_validation(tmp_path):
+    raw = default_config()
+    for module in raw["modules"].values():
+        module.pop("launch", None)
+    raw["modules"]["llm"]["base_url"] = "http://127.0.0.1:17788"
+
+    migrated = normalize_config(raw)
+    llm_launch = migrated["modules"]["llm"]["launch"]
+    assert llm_launch == {
+        "project_path": "",
+        "host": "127.0.0.1",
+        "port": 17788,
+        "runtime_path": "",
+    }
+    assert migrated["modules"]["wake"]["launch"]["port"] == 50020
+    assert migrated["modules"]["asr"]["launch"]["port"] == 50010
+    assert migrated["modules"]["tts"]["launch"]["port"] == 50000
+
+    store = SettingsStore(tmp_path / "data")
+    before = store.config
+    with pytest.raises(ValueError):
+        store.update({"modules": {"asr": {"launch": {"host": "bad host"}}}})
+    with pytest.raises(ValueError):
+        store.update({"modules": {"asr": {"launch": {"port": 70000}}}})
+    with pytest.raises(ValueError):
+        store.update({"modules": {"asr": {"launch": "not an object"}}})
+    assert store.config == before
+
+    updated = store.update(
+        {
+            "modules": {
+                "asr": {
+                    "launch": {
+                        "project_path": r" C:\projects\voice\ASR ",
+                        "host": "0.0.0.0",
+                        "port": 50011,
+                        "runtime_path": " node.exe ",
+                    }
+                }
+            }
+        }
+    )
+    launch = updated["modules"]["asr"]["launch"]
+    assert launch == {
+        "project_path": r"C:\projects\voice\ASR",
+        "host": "0.0.0.0",
+        "port": 50011,
+        "runtime_path": "node.exe",
+    }
+    unchanged = store.update({"modules": {"asr": {"enabled": False}}})
+    assert unchanged["modules"]["asr"]["launch"] == launch
+    assert unchanged["modules"]["asr"]["enabled"] is False
+
+
+def test_launch_command_construction(tmp_path, monkeypatch):
+    monkeypatch.setattr(launcher_module, "_find_powershell", lambda: "powershell.exe")
+    monkeypatch.setattr(launcher_module, "_find_node", lambda runtime: "node.exe")
+
+    kws = tmp_path / "KWS"
+    (kws / "scripts").mkdir(parents=True)
+    (kws / "scripts" / "start-kws.ps1").write_text("", encoding="utf-8")
+    kws_marker = str((kws / "scripts" / "start-kws.ps1").resolve())
+    cmd = build_launch_command(
+        "wake",
+        {
+            "kind": "kws",
+            "launch": {
+                "project_path": str(kws),
+                "host": "0.0.0.0",
+                "port": 50120,
+                "runtime_path": "",
+            },
+        },
+    )
+    assert cmd.command[0] == "powershell.exe"
+    assert kws_marker in cmd.command
+    assert cmd.command[cmd.command.index("-HostAddress") + 1] == "0.0.0.0"
+    assert cmd.command[cmd.command.index("-Port") + 1] == "50120"
+    assert "-NoBrowser" in cmd.command
+    assert cmd.cwd == str(kws.resolve())
+    assert cmd.host_supported is True
+
+    asr = tmp_path / "ASR"
+    (asr / "scripts").mkdir(parents=True)
+    (asr / "scripts" / "start-asr.ps1").write_text("", encoding="utf-8")
+    cmd = build_launch_command(
+        "asr",
+        {
+            "kind": "asr",
+            "launch": {
+                "project_path": str(asr),
+                "host": "127.0.0.1",
+                "port": 50011,
+                "runtime_path": "",
+            },
+        },
+    )
+    assert "start-asr.ps1" in " ".join(cmd.command)
+    assert cmd.command[cmd.command.index("-Port") + 1] == "50011"
+
+    cosy = tmp_path / "CosyVoice"
+    (cosy / "local").mkdir(parents=True)
+    (cosy / "local" / "start-webui.ps1").write_text("", encoding="utf-8")
+    cmd = build_launch_command(
+        "tts",
+        {
+            "kind": "cosyvoice",
+            "launch": {
+                "project_path": str(cosy),
+                "host": "127.0.0.1",
+                "port": 50012,
+                "runtime_path": "",
+            },
+        },
+    )
+    assert cmd.host_supported is False
+    assert "-HostAddress" not in cmd.command
+    assert cmd.command[cmd.command.index("-Port") + 1] == "50012"
+
+    animus = tmp_path / "Animus"
+    (animus / "src").mkdir(parents=True)
+    (animus / "src" / "server.js").write_text("", encoding="utf-8")
+    cmd = build_launch_command(
+        "llm",
+        {
+            "kind": "animus",
+            "launch": {
+                "project_path": str(animus),
+                "host": "0.0.0.0",
+                "port": 17788,
+                "runtime_path": "C:\\tools\\node.exe",
+            },
+        },
+    )
+    assert cmd.command == ["node.exe", str((animus / "src" / "server.js").resolve())]
+    assert cmd.env["ANIMUS_HOST"] == "0.0.0.0"
+    assert cmd.env["ANIMUS_PORT"] == "17788"
+    assert cmd.host_supported is True
+
+    with pytest.raises(LaunchError):
+        build_launch_command(
+            "wake",
+            {"kind": "manual", "launch": {"project_path": str(tmp_path)}},
+        )
+    with pytest.raises(LaunchError):
+        build_launch_command(
+            "asr",
+            {
+                "kind": "asr",
+                "launch": {
+                    "project_path": str(tmp_path),
+                    "host": "127.0.0.1",
+                    "port": 50010,
+                    "runtime_path": "",
+                },
+            },
+        )
+    with pytest.raises(LaunchError):
+        build_launch_command(
+            "asr",
+            {
+                "kind": "asr",
+                "launch": {
+                    "project_path": "",
+                    "host": "127.0.0.1",
+                    "port": 50010,
+                    "runtime_path": "",
+                },
+            },
+        )
+
+
+def test_launch_module_is_detached_and_writes_a_log(tmp_path):
+    def fake_builder(role, module):
+        return LaunchCommand(
+            command=[sys.executable, "-c", "print('detached hello')"],
+            cwd=str(tmp_path),
+            env=os.environ.copy(),
+            host_supported=True,
+        )
+
+    result = launch_module(
+        "asr",
+        {"kind": "asr", "launch": {}},
+        tmp_path / "logs",
+        builder=fake_builder,
+        settle_seconds=1.0,
+    )
+    assert result["detached"] is True
+    assert result["pid"] > 0
+    assert result["state"] == "exited"
+    assert result["exit_code"] == 0
+    log_path = Path(result["log_path"])
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    assert "detached hello" in log_text or any(
+        "detached hello" in line for line in result["log"]
+    )
+    assert result["command"] == [sys.executable, "-c", "print('detached hello')"]
+
+
+def test_launch_endpoint_validates_and_returns_launch_info(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    app = make_app(store)
+    manager = app.state.manager
+    with TestClient(app) as client:
+        response = client.post("/api/modules/wake/launch")
+        assert response.status_code == 400
+        assert "does not support" in response.json()["detail"]
+
+        response = client.post("/api/modules/asr/launch")
+        assert response.status_code == 400
+        assert "Project path" in response.json()["detail"]
+
+        assert client.post("/api/modules/nope/launch").status_code == 404
+
+        def fake_launch(role):
+            return {
+                "role": role,
+                "pid": 4242,
+                "state": "running",
+                "exit_code": None,
+                "started_at": "2026-12-17T00:00:00+08:00",
+                "log_path": "logs/asr.log",
+                "command": ["fake"],
+                "log": [],
+                "host_supported": True,
+                "detached": True,
+            }
+
+        monkeypatch.setattr(manager, "launch_local_module", fake_launch)
+        response = client.post("/api/modules/asr/launch")
+        assert response.status_code == 200, response.text
+        launched = response.json()["launch"]
+        assert launched["pid"] == 4242
+        assert launched["detached"] is True
+        assert launched["state"] == "running"
+

@@ -1,7 +1,8 @@
-"""FastAPI application for the SoulMate modular voice hub."""
+"""FastAPI application for the SoulMate voice companion."""
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -16,6 +17,7 @@ from . import __version__
 from .adapters import ROLE_ORDER, role_metadata
 from .adapters.base import AdapterError
 from .config import SettingsStore
+from .launcher import LaunchError
 from .pipeline import PipelineManager
 
 logger = logging.getLogger("soulmate.app")
@@ -56,7 +58,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
 
     app = FastAPI(
         title="SoulMate",
-        description="Modular voice chat hub: KWS -> ASR -> Animus -> CosyVoice.",
+        description="Modular soulmate: KWS -> ASR -> Animus -> CosyVoice.",
         version=__version__,
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
@@ -171,6 +173,15 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
         except AdapterError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"remote": result}
+
+    @app.post("/api/modules/{role}/launch")
+    async def launch_local_module(role: str):
+        get_adapter(role)
+        try:
+            launched = await asyncio.to_thread(manager.launch_local_module, role)
+        except LaunchError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"launch": launched}
 
     @app.get("/api/status")
     async def status():
