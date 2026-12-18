@@ -11,12 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from . import __version__
 from .adapters import ROLE_ORDER, role_metadata
 from .adapters.base import AdapterError
+from .announcements import event_options
 from .config import SettingsStore
+from .keywords import KeywordSyncError
 from .launcher import LaunchError
 from .pipeline import PipelineManager
 
@@ -51,9 +53,11 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await manager.start()
+        manager.emit_event("service_start")
         try:
             yield
         finally:
+            await manager.announce_service_stop()
             await manager.stop()
 
     app = FastAPI(
@@ -109,6 +113,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
                 "version": __version__,
             },
             "auth_required": bool(token),
+            "event_options": event_options(),
         }
 
     @app.put("/api/config")
@@ -172,6 +177,17 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except AdapterError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        action_events = {
+            ("wake", "restart"): "kws_restart",
+            ("wake", "enable"): "kws_enable",
+            ("wake", "disable"): "kws_disable",
+            ("llm", "switch_persona"): "persona_switch",
+            ("llm", "set_default_model"): "model_default",
+            ("llm", "reset_latest_session"): "session_reset",
+        }
+        event = action_events.get((role, str(payload.get("action") or "")))
+        if event:
+            manager.emit_event(event)
         return {"remote": result}
 
     @app.post("/api/modules/{role}/launch")
@@ -180,8 +196,50 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
         try:
             launched = await asyncio.to_thread(manager.launch_local_module, role)
         except LaunchError as exc:
+            manager.emit_event("module_failed", role)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if launched.get("state") == "running":
+            manager.emit_event("module_launch", role)
+        else:
+            manager.emit_event("module_failed", role)
         return {"launch": launched}
+
+    @app.post("/api/wake-words/sync")
+    async def sync_wake_words():
+        try:
+            result = await manager.sync_wake_words_to_kws()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeywordSyncError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"sync": result}
+
+    @app.get("/api/announcements")
+    async def announcements():
+        return {"events": await manager.pending_announcements()}
+
+    @app.get("/api/announcements/{announcement_id}/audio")
+    async def announcement_audio(announcement_id: int):
+        path = manager.announcement_audio_path(announcement_id)
+        if path is None:
+            raise HTTPException(status_code=404, detail="Announcement audio is not available")
+        return FileResponse(
+            path, media_type="audio/wav", filename=f"soulmate-announcement-{announcement_id}.wav"
+        )
+
+    @app.post("/api/announcements/{announcement_id}/ack")
+    async def ack_announcement(announcement_id: int):
+        if not manager.ack_announcement(announcement_id):
+            raise HTTPException(status_code=404, detail="Announcement not found")
+        return {"ok": True}
+
+    @app.post("/api/announcements/preview")
+    async def preview_announcement(payload: dict[str, Any] = Body(...)):
+        try:
+            audio = await manager.preview_announcement(str(payload.get("text") or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(content=audio, media_type="audio/wav")
 
     @app.get("/api/status")
     async def status():

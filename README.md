@@ -1,6 +1,6 @@
 # SoulMate
 
-SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒、语音识别、大模型对话或语音合成，而是通过 HTTP 把四个独立的 PenguinDIY 项目——KWS、ASR、Animus、CosyVoice——接成一条完整链路，并以浏览器面板提供适配器热切换、模块健康检查和运行记录。它适合在本机把“唤醒 → 识别 → 带人格与记忆的回复 → 语音回答”的闭环跑起来，同时保留每个环节独立启动、替换和排查的自由。
+SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒、语音识别、大模型对话或语音合成，而是通过 HTTP 把四个独立的 PenguinDIY 项目——KWS、ASR、Animus、CosyVoice——接成一条完整链路，并以浏览器面板提供适配器热切换、模块健康检查、唤醒词词表、固定条件语句播报和运行记录。它适合在本机把“唤醒 → 识别 → 带人格与记忆的回复 → 语音回答”的闭环跑起来，同时保留每个环节独立启动、替换和排查的自由。
 
 ## 一眼看懂
 
@@ -8,7 +8,7 @@ SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒�
 - 四个角色：唤醒 `wake` → 转写 `asr` → 对话 `llm` → 合成 `tts`
 - 四个默认端口：KWS `50020`、ASR `50010`、Animus `7788`、CosyVoice `50000`
 - 四个服务是独立项目，不在本仓库内；SoulMate 不加载它们的模型
-- 本地数据默认写入 `./data`；`data/config.json` 保存模块配置和密钥
+- 本地数据默认写入 `./data`；`data/config.json` 保存模块配置、唤醒词词表、条件语句和密钥
 
 ## 语音链路
 
@@ -137,14 +137,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 - **总览**：四个模块的在线/离线/加载中/已停用状态、KWS 监听器状态、运行数量汇总与最近运行；顶部状态持续轮询。
 - **语音实验**：麦克风录音、上传音频、输入文字；勾选“自动播放回复”控制是否自动播放合成音频。运行中显示各阶段和流式回复，最近一次结果保留在页面上。
-- **模块管理**：分页配置四个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程。保存后立即热切换。
+- **模块管理**：分页配置四个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。唤醒页还提供独立的**唤醒词词表**编辑器，并可把词表同步到本地 KWS 项目（写入 `config/keywords_raw.txt`、运行 `scripts/build-keywords.ps1`，并**完整重启 KWS 服务进程**让新关键词生效）。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程。保存后立即热切换。
+- **条件语句**：为“服务启动/关闭”“本地模块启动成功/失败”“KWS 内核/监听操作”“Animus 人格/模型/会话操作”等固定条件配置要播放的语句；同一条件下可配置多条，触发时随机选择一条，通过已配置的 TTS 合成并在浏览器播放。
 - **运行记录**：查看每次运行的来源、状态、输入、转写、流式与最终回复、各阶段耗时和错误；可播放输出音频、回看输入音频。若启用了令牌，可通过侧栏“访问令牌”重新输入（保存在浏览器 `localStorage`）。
 
 ## 配置详解
 
 ### KWS（唤醒）
 
-适配器选项：`poll_interval`（默认 `1.2` 秒，`0.5`–`10.0`）、`strip_wake_word`（默认开启）、`wake_words`（唤醒词列表，换行或逗号分隔，默认含“你好小智”）。
+适配器选项：`poll_interval`（默认 `1.2` 秒，`0.5`–`10.0`）、`strip_wake_word`（默认开启）。唤醒词词表已从适配器选项中独立为配置顶层的 `wake_words`（每行一个或数组，默认含“你好小智”，不能包含 `@`、`#`、`:` 或换行）。
+
+**唤醒词词表与 KWS**：`wake_words` 只决定 SoulMate 在转写开头剥掉哪些词，**不会自动改变 KWS 实际激活的关键词**。KWS 读取的是自身项目里的 `config/keywords.txt`（由 `config/keywords_raw.txt` 经 `scripts/build-keywords.ps1` 生成）。要让 KWS 按 SoulMate 的词表激活，在“模块管理 → 唤醒”中编辑词表并点击“同步并重启 KWS”：SoulMate 需要已填写 KWS 本地项目路径，会写入 `keywords_raw.txt` 的 `词语 @标签` 行、运行生成脚本，然后**结束当前 KWS 服务进程并用项目启动脚本重新拉起**，等待 `/health` 就绪后返回；生成失败会恢复原有两个关键词文件。KWS 未运行或重启失败时，文件仍会写入，接口会返回重启失败提示，稍后可在 KWS 侧重启。
+
+> **为什么“重启内核”没用**：KWS 的 `/api/kernel/restart` 只是停止/启动工作线程，`_ensure_models()` 会复用已经加载的 `WakeWordDetector`，而关键词文件只在检测器创建时读取一次，因此内核重启不会重载新的 `keywords.txt`，`/api/state` 里的 `wake_words` 也仍来自服务启动时读取的旧配置。必须重启整个 KWS 服务进程（或修改 KWS 内核代码让重启时重建检测器）。SoulMate 的“同步并重启 KWS”已经按完整服务重启处理。
+
+旧配置里 `wake.options.wake_words` 会在加载或保存时迁移到顶层 `wake_words`。
 
 “模块管理 → 唤醒”的远端卡片可读写 KWS 的 `speaker_threshold`（**命令段**声纹余弦阈值，KWS 默认 `0.45`）、`wake_threshold`（**唤醒段**声纹余弦阈值，KWS 默认 `0.40`）以及 `auto_transcribe`（KWS 保存录音后是否自行转写）。远端更新只接受这三个字段，其它键返回 400；唤醒词关键词命中阈值（KWS 的 `kws.keywords_threshold`，默认 `0.25`）属于 KWS 自己的设置，不是声纹阈值，也不在 SoulMate 的远端字段中，请在 KWS WebUI 调整。SoulMate 管线始终会对收到的录音执行自己的 ASR 阶段，`auto_transcribe` 只影响 KWS 侧行为。
 
@@ -174,6 +181,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 | `clean_tts_text` | `true` | 布尔 | 合成前清理 Markdown、HTML、URL 和 emoji |
 | `max_audio_mb` | `30` | 1–200 | 单次上传或 KWS 录音大小上限 |
 | `max_text_chars` | `8000` | 100–20000 | 文本输入字符上限 |
+
+### 条件语句（特定操作播报）
+
+“条件语句”页用于配置**与语音输入内容无关**的固定播报：当 SoulMate 执行特定操作时，用当前 TTS 模块把配置的句子合成 WAV 并在面板里播放。固定条件由程序提供，不需要也不会匹配用户说的话：
+
+| 条件 | 触发时机 |
+| --- | --- |
+| `service_start` | SoulMate 服务启动完成；页面连上后播放（若 TTS 当时未就绪，会在等待窗口内重试合成） |
+| `service_stop` | 收到关闭请求、进程退出前；会短暂等待页面确认收到并开始播放 |
+| `module_launch` / `module_failed` | 从面板拉起本地模块成功并保持运行 / 拉起失败或启动后立即退出；可再限定某个模块（唤醒/ASR/对话/合成）或留空表示任意模块 |
+| `kws_restart` / `kws_enable` / `kws_disable` | KWS 内核重启 / 启用监听 / 暂停监听成功 |
+| `persona_switch` / `model_default` / `session_reset` | Animus 切换人格 / 设置默认模型 / 重置最近会话成功 |
+| `watcher_error` | KWS 监听器从正常状态进入异常状态 |
+
+每个条件下可配置多条启用语句，触发时随机选一条；保存时整表替换并立即生效（不需要重启）。所有条目保存在 `data/config.json` 的 `event_phrases` 中，字段为 `event`、`module`（仅模块类条件使用，可为空）、`text`（最多 500 字符）和 `enabled`。TTS 被停用、离线或合成超时会记录失败并在下一次轮询重试，短时间内无法恢复时面板会提示合成失败。浏览器自动播放策略同样适用：页面还没有用户交互时可能拦截；顶部的“条件播报”条会保留最近一条并允许点击“重播”。服务关闭前的播报依赖页面在线，若页面未打开或浏览器拦截自动播放，不会补播。
 
 ## 本地模块启动
 
@@ -214,6 +236,7 @@ data/
 ├─ runs/<run-id>.json             # 阶段、文本、模型、用量、错误
 ├─ audio/<run-id>.input.<ext>     # 上传或 KWS 的输入音频
 ├─ audio/<run-id>.output.wav      # 合成回复
+├─ audio/announce-<id>.wav        # 条件语句播报（运行时临时文件，启动时清理）
 ├─ logs/<role>.log                 # 本地模块独立进程的启动日志
 └─ config.broken-<时间戳>.json     # 配置损坏时的自动备份（如发生）
 ```
@@ -227,10 +250,15 @@ data/
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | SoulMate 存活检查，始终免鉴权 |
-| GET | `/api/config` | 读取脱敏配置、服务信息和 `auth_required` |
-| PUT | `/api/config` | 提交 `modules`/`pipeline` 更新；校验成功后写入并热切换 |
+| GET | `/api/config` | 读取脱敏配置、服务信息、`auth_required` 与固定条件 `event_options` |
+| PUT | `/api/config` | 提交 `modules`/`pipeline`/`wake_words`/`event_phrases` 更新；校验成功后写入并热切换 |
 | GET | `/api/adapters` | 四个角色的可用 kind、默认地址、`option_fields`、是否支持本地启动等面板元数据 |
 | GET | `/api/status` | 模块健康、KWS 监听状态和运行数量汇总 |
+| POST | `/api/wake-words/sync` | 把顶层 `wake_words` 写入本地 KWS 项目的关键词文件、重建关键词，并完整重启本地 KWS 服务进程；KWS 项目/生成失败返回 4xx/5xx，服务未运行/重启失败在 200 响应中给出 `warning` |
+| GET | `/api/announcements` | 拉取待播放的条件语句（惰性合成音频；同一事件只交付一次，失败会自动重试后过期） |
+| GET | `/api/announcements/{id}/audio` | 条件语句合成出的 WAV |
+| POST | `/api/announcements/{id}/ack` | 页面确认已取得播报音频；关闭服务前会等待此确认 |
+| POST | `/api/announcements/preview` | JSON `{"text": "..."}`，用当前 TTS 合成试听 WAV |
 | POST | `/api/modules/{role}/test` | 立即执行模块健康检查，返回延迟与详情 |
 | GET | `/api/modules/{role}/remote` | 读取远端信息（KWS 内核与阈值、Animus provider/人格/会话、CosyVoice 音色等） |
 | PUT | `/api/modules/wake/remote` | 更新 KWS 的 `speaker_threshold`、`wake_threshold`、`auto_transcribe` |
@@ -254,7 +282,7 @@ data/
 
 ## 测试与实机验证
 
-- `pytest` 已包含在 `requirements.txt`，测试位于 `tests/`。在仓库根运行 `python -m pytest -q`。当前 `tests/test_core.py` 的 23 项测试全部通过（2026-12-18 本地运行），覆盖配置默认值/校验/脱敏/损坏备份、音频辅助与唤醒词剥离、HTTP API 与元数据、文本/音频管线成功路径、输入校验、失败阶段归属、停用模块、串行执行、运行裁剪、KWS 监听器游标与录制入队、访问令牌保护，以及本地启动配置迁移、启动命令构建、独立进程日志与 `/launch` 接口校验。自动化测试不启动四个外部服务，也不能替代真实联调。
+- `pytest` 已包含在 `requirements.txt`，测试位于 `tests/`。在仓库根运行 `python -m pytest -q`。当前 `tests/test_core.py` 的 30 项测试全部通过（2026-12-18 本地运行），覆盖配置默认值/校验/脱敏/损坏备份、唤醒词词表迁移与校验、KWS 关键词同步与失败回滚、KWS 服务重启路径与未运行提示、条件语句校验与事件播报合成/确认、音频辅助与唤醒词剥离、HTTP API 与元数据、文本/音频管线成功路径、输入校验、失败阶段归属、停用模块、串行执行、运行裁剪、KWS 监听器游标与录制入队、访问令牌保护，以及本地启动配置迁移、启动命令构建、独立进程日志与 `/launch` 接口校验。自动化测试不启动四个外部服务，也不能替代真实联调。
 - **2026-12-17 面板验证**：补齐并打通面板前端（此前 `app.js` 与样式尾部未装配完成），使用无头 Chrome 实际加载面板，验证了总览、语音实验、模块管理、运行记录四个视图、令牌弹窗、模块配置表单热切换与文本提交；无浏览器脚本错误。运行记录现在同时显示各阶段耗时、输出音频与输入音频回放。
 - **2026-12-18 本地启动验证**：使用隔离数据目录和一个示例 ASR 项目验证了模块管理页的本地启动区域：项目路径/绑定地址/运行时字段、修改绑定端口时自动同步 Base URL、点击“启动本地模块”后拉起独立进程并显示 PID、日志路径与日志尾部；期间无浏览器脚本错误。
 - **2026-12-16 实机验证记录**：四个真实本地服务同时启动并可用；文本输入走通 `Animus → CosyVoice`；使用 KWS 实际录制的音频走通 `KWS 录音 → ASR → Animus → CosyVoice`。相关运行均为 `succeeded`，可在面板“运行记录”或本地 `data/runs/` 查看（数据目录不入库）。
@@ -265,7 +293,9 @@ data/
 | --- | --- | --- |
 | CosyVoice 报没有保存音色 | `/api/voices` 是否为空；kind 是否为 `cosyvoice` | 在 CosyVoice WebUI 保存音色，面板选择该音色（或确认留空会自动选第一个）；核对 50000 端口 |
 | KWS 唤醒后没有新运行 | watcher 是否 `watching`、监听是否启用；KWS `/api/state` 的内核、唤醒词和声纹 profile | 切回 `kws` 并保存；在 KWS WebUI 注册声纹、检查唤醒词/阈值；确认有未被拒绝的 `recording_saved` 事件 |
-| 转写仍带唤醒词 | `wake_words` 与 KWS 唤醒词是否一致；录音是否包含唤醒词；转写是否以该词开头 | 对齐词表；必要时让 KWS 录音包含唤醒词；同音错字不会被去掉 |
+| 转写仍带唤醒词 | `wake_words` 与 KWS 唤醒词是否一致；录音是否包含唤醒词；转写是否以该词开头 | 对齐词表并执行“同步并重启 KWS”；必要时让 KWS 录音包含唤醒词；同音错字不会被去掉 |
+| 改了词表 KWS 还在用旧唤醒词 | 是否只点了“重启内核”；KWS `/api/state` 的 `wake_words` 是否仍是旧值 | 内核重启不会重载关键词检测器；请用“同步并重启 KWS”或手动完整重启 KWS 服务进程 |
+| 条件语句不播放 | TTS 是否启用且可用；页面是否在线；浏览器是否拦截自动播放 | 查看接口/面板的合成错误提示；点击顶部“重播”；与页面交互一次后再试 |
 | 回复音频不自动播放 | “自动播放回复”开关和浏览器自动播放权限 | 勾选开关并与页面交互一次；仍被拦截时点击音频播放 |
 | 模块 loading/offline | 各服务健康地址、模型是否加载、`base_url` | 等模型加载完；核对下游日志和端口；SoulMate 本身无需重启 |
 | 改端口/地址不生效或冲突 | 是否改的是面板 `base_url`；8787 或下游端口是否被占用 | `.env` 四个 URL 只作首次配置；换 SoulMate 端口用 `--port`，换下游地址在面板改 |

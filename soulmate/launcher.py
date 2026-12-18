@@ -6,6 +6,7 @@ import ipaddress
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -287,6 +288,177 @@ def _reap(process: subprocess.Popen[bytes]) -> None:
         process.wait()
     except Exception:  # noqa: BLE001 - best-effort reaping only
         pass
+
+
+def _run_output(command: list[str], timeout: float = 10.0) -> tuple[int, str]:
+    try:
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LaunchError(f"Could not run {command[0]}: {exc}") from exc
+    return completed.returncode, _decode_output(completed.stdout or b"")
+
+
+def find_kws_processes(port: int) -> list[int]:
+    """Find local KWS service processes listening on or bound to *port*.
+
+    ``KWSKernel.restart()`` reuses its cached WakeWordDetector, so keyword
+    files only reload when the whole KWS service process restarts.  The search
+    is restricted to processes whose command line identifies ``kws.server`` to
+    avoid stopping an unrelated service that happens to own the same port.
+    """
+    port = int(port)
+    if port < 1 or port > 65535:
+        raise LaunchError("Port must be between 1 and 65535")
+    pids: set[int] = set()
+    if os.name == "nt":
+        powershell = _find_powershell()
+        script = (
+            "$pids = @(); "
+            f"$listeners = Get-NetTCPConnection -LocalPort {port} -State Listen "
+            "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique; "
+            "foreach ($pidValue in $listeners) { "
+            "$proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $pidValue) "
+            "-ErrorAction SilentlyContinue; "
+            "if ($proc -and $proc.Name -match 'python' -and $proc.CommandLine -match 'kws\\.server') "
+            "{ $pids += [int]$pidValue } }; "
+            "$owned = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { "
+            "$_.Name -match 'python' -and $_.CommandLine -match 'kws\\.server' -and "
+            f"$_.CommandLine -match '(^|\\s)--port\\s+{port}(\\s|$)' }}; "
+            "foreach ($proc in $owned) { $pids += [int]$proc.ProcessId }; "
+            "$pids | Sort-Object -Unique"
+        )
+        _, output = _run_output([powershell, "-NoProfile", "-Command", script])
+        return _parse_pids(output)
+    candidates: list[str] = []
+    if shutil.which("lsof"):
+        _, output = _run_output(
+            ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"], timeout=6.0
+        )
+        candidates.extend(line.strip() for line in output.splitlines() if line.strip())
+    args_map: dict[int, str] = {}
+    comm_map: dict[int, str] = {}
+    if shutil.which("ps"):
+        _, output = _run_output(["ps", "-eo", "pid=,comm=,args="], timeout=6.0)
+        for line in output.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) != 3 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            comm_map[pid] = parts[1]
+            args_map[pid] = parts[2]
+            if "python" not in parts[1].lower():
+                continue
+            if "kws.server" in parts[2] and re.search(
+                rf"(^|\s)--port\s+{port}(\s|$)", parts[2]
+            ):
+                pids.add(pid)
+    for value in candidates:
+        if not value.isdigit():
+            continue
+        pid = int(value)
+        if (
+            "python" in comm_map.get(pid, "").lower()
+            and "kws.server" in args_map.get(pid, "")
+        ):
+            pids.add(pid)
+    return sorted(pids)
+
+
+def _parse_pids(output: str) -> list[int]:
+    pids: set[int] = set()
+    for line in output.splitlines():
+        value = line.strip()
+        if value.isdigit():
+            pids.add(int(value))
+    return sorted(pids)
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        # os.kill(pid, 0) on Windows is not a liveness check (it sends
+        # CTRL_C_EVENT), so query the process handle through Win32 instead.
+        import ctypes
+        from ctypes import wintypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+        if not handle:
+            # Access denied still means the process exists.
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def stop_local_processes(pids: list[int], timeout: float = 5.0) -> list[int]:
+    """Force-stop local processes; return PIDs that are still alive."""
+    unique = sorted({int(pid) for pid in pids if int(pid) > 0})
+    if not unique:
+        return []
+    if os.name == "nt":
+        for pid in unique:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8.0,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    else:
+        for pid in unique:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        remaining = [pid for pid in unique if _pid_alive(pid)]
+        if not remaining:
+            return []
+        time.sleep(0.1)
+    if os.name != "nt":
+        for pid in unique:
+            if _pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        time.sleep(0.1)
+    return [pid for pid in unique if _pid_alive(pid)]
 
 
 def launch_module(

@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import logging
+import random
 import time
 from datetime import datetime
 from pathlib import Path
@@ -14,14 +15,26 @@ from uuid import uuid4
 
 from .adapters import ROLE_ORDER, create_adapter
 from .adapters.base import BaseAdapter, _short
+from .announcements import MODULE_SCOPED_EVENTS
 from .audio import audio_extension, clean_for_speech, strip_wake_prefix, wav_duration
 from .config import SettingsStore
-from .launcher import LaunchError, launch_module, launch_spec
+from .keywords import sync_kws_keywords
+from .launcher import (
+    LaunchError,
+    find_kws_processes,
+    launch_module,
+    launch_spec,
+    stop_local_processes,
+)
 
 logger = logging.getLogger("soulmate.pipeline")
 
 STAGE_KEYS = ("input", "asr", "llm", "tts")
 TERMINAL_STATUSES = ("succeeded", "failed")
+_ANNOUNCEMENT_TTS_TIMEOUT = 15.0
+_ANNOUNCEMENT_RETRY_WINDOW = 120.0
+_ANNOUNCEMENT_MAX_ATTEMPTS = 10
+_ANNOUNCEMENT_RETENTION = 100
 
 
 def _now() -> str:
@@ -82,7 +95,13 @@ class PipelineManager:
         self._shutdown = False
         self._watcher_state = self._watcher_defaults("disabled")
         self._runs: dict[str, dict[str, Any]] = {}
+        self._announcements: list[dict[str, Any]] = []
+        self._announcement_next_id = 1
+        self._announcement_lock = asyncio.Lock()
+        self._service_stop_emitted = False
         self._load_runs()
+        for stale in self.audio_dir.glob("announce-*.wav"):
+            stale.unlink(missing_ok=True)
 
     @staticmethod
     def _watcher_defaults(state: str) -> dict[str, Any]:
@@ -306,9 +325,12 @@ class PipelineManager:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                was_error = self._watcher_state.get("state") == "error"
                 self._watcher_state["state"] = "error"
                 self._watcher_state["last_error"] = _error_text(exc)
                 self._watcher_state["last_poll_at"] = _now()
+                if not was_error:
+                    self.emit_event("watcher_error")
                 logger.warning("KWS watcher error: %s", exc)
                 await asyncio.sleep(2.0 if cursor is None else 1.0)
 
@@ -364,6 +386,303 @@ class PipelineManager:
         if spec is None:
             raise LaunchError("This module kind does not support local launching")
         return launch_module(role, module, self.data_dir / "logs")
+
+    def _restart_local_kws_service(self, module: dict[str, Any]) -> dict[str, Any]:
+        """Fully restart the KWS service process so keywords are reloaded.
+
+        KWS's own ``/api/kernel/restart`` only stops/starts the worker and
+        reuses the cached WakeWordDetector, so it keeps the old keyword file.
+        """
+        launch = module.get("launch") or {}
+        host = str(launch.get("host") or "127.0.0.1").strip()
+        port = int(launch.get("port") or 0)
+        if host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
+            return {
+                "restarted": False,
+                "service_running": False,
+                "pids": [],
+                "warning": "KWS is configured on a non-local host; restart its service manually to reload keywords.",
+            }
+        if port < 1 or port > 65535:
+            raise LaunchError("KWS launch port is not configured correctly")
+        spec = launch_spec("wake", str(module.get("kind") or ""))
+        if spec is None:
+            return {
+                "restarted": False,
+                "service_running": False,
+                "pids": [],
+                "warning": "This wake adapter has no local KWS service to restart.",
+            }
+        pids = find_kws_processes(port)
+        if not pids:
+            return {
+                "restarted": False,
+                "service_running": False,
+                "pids": [],
+                "warning": f"No KWS service looks like it is running on port {port}; the files are updated and will take effect when KWS starts.",
+            }
+        remaining = stop_local_processes(pids)
+        if remaining:
+            return {
+                "restarted": False,
+                "service_running": False,
+                "pids": pids,
+                "warning": "Could not stop KWS process(es): " + ", ".join(map(str, remaining)),
+            }
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not find_kws_processes(port):
+                break
+            time.sleep(0.2)
+        launched = launch_module("wake", module, self.data_dir / "logs")
+        running = launched.get("state") == "running"
+        warning = None
+        if not running:
+            warning = (
+                "KWS was stopped but the restarted process exited immediately "
+                f"with code {launched.get('exit_code')}; see {launched.get('log_path')}"
+            )
+        return {
+            "restarted": running,
+            "service_running": running,
+            "pids": pids,
+            "launched": launched,
+            "warning": warning,
+        }
+
+    async def _wait_for_kws_ready(self, timeout: float = 30.0) -> bool:
+        adapter = self._adapters.get("wake")
+        if adapter is None:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self._shutdown:
+            try:
+                health = await adapter.health()
+            except Exception:  # noqa: BLE001
+                health = None
+            if health is not None and health.ok:
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    async def sync_wake_words_to_kws(self) -> dict[str, Any]:
+        """Write the wake-word lexicon into the local KWS project and reload it."""
+        module = copy.deepcopy(self._config["modules"]["wake"])
+        if str(module.get("kind") or "") != "kws":
+            raise ValueError("Only the KWS wake adapter can sync wake words")
+        words = list(self._config.get("wake_words") or [])
+        result = await asyncio.to_thread(sync_kws_keywords, module, words)
+        try:
+            restart = await asyncio.to_thread(self._restart_local_kws_service, module)
+        except Exception as exc:  # noqa: BLE001
+            restart = {
+                "restarted": False,
+                "service_running": False,
+                "pids": [],
+                "warning": f"Keywords were updated but restarting the KWS service failed: {_error_text(exc)}",
+            }
+        if restart.get("restarted"):
+            if not await self._wait_for_kws_ready():
+                restart["warning"] = (
+                    "KWS service was restarted, but it did not become ready within 30 seconds; "
+                    "check the KWS log and /api/state."
+                )
+            self.emit_event("kws_restart")
+        return {**result, **restart}
+
+    def emit_event(self, event: str, module: str = "") -> dict[str, Any] | None:
+        """Queue one random configured phrase for a fixed operation event."""
+        rules = [
+            rule
+            for rule in (self._config.get("event_phrases") or [])
+            if rule.get("enabled")
+            and rule.get("event") == event
+            and (
+                event not in MODULE_SCOPED_EVENTS
+                or not rule.get("module")
+                or rule.get("module") == module
+            )
+        ]
+        if not rules:
+            return None
+        chosen = random.choice(rules)
+        record = {
+            "id": self._announcement_next_id,
+            "event": event,
+            "module": module if event in MODULE_SCOPED_EVENTS else "",
+            "text": str(chosen.get("text") or ""),
+            "created_at": _now(),
+            "status": "pending",
+            "attempts": 0,
+            "next_attempt_at": 0.0,
+            "expires_at": time.monotonic() + _ANNOUNCEMENT_RETRY_WINDOW,
+            "audio_file": None,
+            "audio_url": None,
+            "delivered": False,
+            "acked": False,
+            "error": None,
+        }
+        self._announcement_next_id += 1
+        self._announcements.append(record)
+        self._trim_announcements()
+        return self._public_announcement(record)
+
+    @staticmethod
+    def _public_announcement(record: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: record.get(key)
+            for key in (
+                "id",
+                "event",
+                "module",
+                "text",
+                "created_at",
+                "audio_url",
+                "error",
+            )
+        }
+
+    def _remove_announcement_files(self, record: dict[str, Any]) -> None:
+        name = record.get("audio_file")
+        if name:
+            self._audio_path(str(name)).unlink(missing_ok=True)
+
+    def _trim_announcements(self) -> None:
+        while len(self._announcements) > _ANNOUNCEMENT_RETENTION:
+            index = next(
+                (
+                    position
+                    for position, item in enumerate(self._announcements)
+                    if item.get("delivered")
+                ),
+                None,
+            )
+            if index is None:
+                break
+            removed = self._announcements.pop(index)
+            self._remove_announcement_files(removed)
+
+    async def _synthesize_announcement_audio(self, text: str) -> bytes:
+        modules = self._config["modules"]
+        if not modules["tts"].get("enabled"):
+            raise ValueError("TTS module is disabled")
+        adapter = self._adapters.get("tts")
+        if adapter is None:
+            raise ValueError("TTS adapter is not available")
+        pipeline = self._config["pipeline"]
+        speech = clean_for_speech(text) if pipeline.get("clean_tts_text") else text
+        if not speech:
+            speech = text
+        try:
+            result = await asyncio.wait_for(
+                adapter.synth(speech), timeout=_ANNOUNCEMENT_TTS_TIMEOUT
+            )
+        except asyncio.TimeoutError as exc:
+            raise ValueError("TTS timed out while synthesizing the phrase") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(_error_text(exc)) from exc
+        audio = _result_field(result, "audio", b"")
+        if not isinstance(audio, (bytes, bytearray)) or not audio:
+            raise ValueError("TTS returned empty audio")
+        return bytes(audio)
+
+    async def _prepare_announcement(self, record: dict[str, Any]) -> None:
+        if record.get("audio_file") or record.get("status") == "failed":
+            return
+        now = time.monotonic()
+        if now < float(record.get("next_attempt_at") or 0.0):
+            return
+        try:
+            audio = await self._synthesize_announcement_audio(record["text"])
+            output_file = f"announce-{record['id']}.wav"
+            self._audio_path(output_file).write_bytes(audio)
+        except Exception as exc:  # noqa: BLE001
+            record["attempts"] = int(record.get("attempts") or 0) + 1
+            record["error"] = _error_text(exc)
+            delay = min(2 ** record["attempts"], 15)
+            record["next_attempt_at"] = now + delay
+            if (
+                record["attempts"] >= _ANNOUNCEMENT_MAX_ATTEMPTS
+                or now >= float(record.get("expires_at") or 0.0)
+            ):
+                record["status"] = "failed"
+            return
+        record["audio_file"] = output_file
+        record["audio_url"] = f"/api/announcements/{record['id']}/audio"
+        record["status"] = "ready"
+        record["error"] = None
+
+    async def pending_announcements(self) -> list[dict[str, Any]]:
+        """Return phrases ready for playback; lazily synthesize pending ones."""
+        async with self._announcement_lock:
+            now = time.monotonic()
+            results: list[dict[str, Any]] = []
+            for record in list(self._announcements):
+                if record.get("delivered"):
+                    continue
+                await self._prepare_announcement(record)
+                if record.get("audio_file"):
+                    record["delivered"] = True
+                    results.append(self._public_announcement(record))
+                elif record.get("status") == "failed" or now >= float(
+                    record.get("expires_at") or 0.0
+                ):
+                    record["delivered"] = True
+                    results.append(self._public_announcement(record))
+            self._trim_announcements()
+            return results
+
+    def ack_announcement(self, announcement_id: int) -> bool:
+        for record in self._announcements:
+            if int(record.get("id") or 0) == announcement_id:
+                record["acked"] = True
+                record["delivered"] = True
+                return True
+        return False
+
+    async def wait_for_announcement_acks(
+        self, announcement_ids: list[int], timeout: float = 6.0
+    ) -> bool:
+        if not announcement_ids:
+            return True
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            pending = {
+                int(record.get("id") or 0)
+                for record in self._announcements
+                if not record.get("acked")
+            }
+            if not pending.intersection(announcement_ids):
+                return True
+            await asyncio.sleep(0.05)
+        return False
+
+    async def announce_service_stop(self, timeout: float = 6.0) -> None:
+        """Emit the stop phrase once, while the page can still poll and fetch audio."""
+        if self._service_stop_emitted:
+            return
+        self._service_stop_emitted = True
+        record = self.emit_event("service_stop")
+        if record is not None:
+            await self.wait_for_announcement_acks([int(record["id"])], timeout=timeout)
+
+    def announcement_audio_path(self, announcement_id: int) -> Path | None:
+        for record in self._announcements:
+            if int(record.get("id") or 0) == announcement_id:
+                name = record.get("audio_file")
+                if name:
+                    path = self._audio_path(str(name))
+                    return path if path.is_file() else None
+                return None
+        return None
+
+    async def preview_announcement(self, text: str) -> bytes:
+        value = str(text or "").strip()
+        if not value:
+            raise ValueError("Phrase text is empty")
+        if len(value) > 500:
+            raise ValueError("Phrase text must be <= 500 characters")
+        return await self._synthesize_announcement_audio(value)
 
     @staticmethod
     def _new_run_id() -> str:
@@ -591,7 +910,7 @@ class PipelineManager:
             wake = modules.get("wake") or {}
             wake_options = wake.get("options") or {}
             if wake_options.get("strip_wake_word"):
-                transcript = strip_wake_prefix(raw, wake_options.get("wake_words") or [])
+                transcript = strip_wake_prefix(raw, self._config.get("wake_words") or [])
             else:
                 transcript = raw
             transcript = transcript.strip()

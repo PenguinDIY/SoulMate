@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .adapters import ROLE_ORDER, adapter_class, default_module, default_options
+from .announcements import EVENT_KEYS, MODULE_SCOPED_EVENTS
 from .launcher import default_launch, normalize_launch
 
 logger = logging.getLogger("soulmate.config")
@@ -29,6 +30,10 @@ DEFAULT_PIPELINE = {
     "max_audio_mb": 30,
     "max_text_chars": 8000,
 }
+DEFAULT_WAKE_WORDS = ["你好小智"]
+_ANNOUNCEMENT_LIMIT = 100
+_ANNOUNCEMENT_TEXT_LIMIT = 500
+_WAKE_WORD_UNSUPPORTED = ("@", "#", ":")
 
 
 def default_config() -> dict[str, Any]:
@@ -41,6 +46,8 @@ def default_config() -> dict[str, Any]:
         "version": CONFIG_VERSION,
         "modules": modules,
         "pipeline": copy.deepcopy(DEFAULT_PIPELINE),
+        "wake_words": list(DEFAULT_WAKE_WORDS),
+        "event_phrases": [],
     }
 
 
@@ -52,6 +59,66 @@ def _as_bool(value: Any, label: str) -> bool:
     if isinstance(value, str) and value.strip().lower() in ("false", "0", "no", "off"):
         return False
     raise ValueError(f"{label} must be a boolean")
+
+
+def _normalize_wake_words(value: Any) -> list[str]:
+    if isinstance(value, str):
+        items = value.replace("\n", ",").split(",")
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        raise ValueError("wake_words must be a list of strings")
+    words: list[str] = []
+    for item in items:
+        word = str(item).strip()
+        if not word:
+            continue
+        if "\n" in word or "\r" in word:
+            raise ValueError("wake_words entries must be single-line strings")
+        if any(char in word for char in _WAKE_WORD_UNSUPPORTED):
+            raise ValueError("wake_words entries cannot contain @, # or :")
+        if word not in words:
+            words.append(word)
+    if len(words) > 50:
+        raise ValueError("wake_words can contain at most 50 entries")
+    if any(len(word) > 64 for word in words):
+        raise ValueError("wake_words entries must be 64 characters or fewer")
+    return words
+
+
+def _normalize_event_phrases(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("event_phrases must be a list")
+    if len(raw) > _ANNOUNCEMENT_LIMIT:
+        raise ValueError(f"event_phrases can contain at most {_ANNOUNCEMENT_LIMIT} entries")
+    phrases: list[dict[str, Any]] = []
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"event_phrases[{index}] must be an object")
+        event = str(item.get("event") or "").strip()
+        if event not in EVENT_KEYS:
+            raise ValueError(f"event_phrases[{index}].event is not a supported event")
+        text = str(item.get("text") or "").strip()
+        if not text:
+            raise ValueError(f"event_phrases[{index}].text is required")
+        if len(text) > _ANNOUNCEMENT_TEXT_LIMIT:
+            raise ValueError(
+                f"event_phrases[{index}].text must be <= {_ANNOUNCEMENT_TEXT_LIMIT} characters"
+            )
+        enabled = _as_bool(item.get("enabled", True), f"event_phrases[{index}].enabled")
+        module = str(item.get("module") or "").strip()
+        if module and event not in MODULE_SCOPED_EVENTS:
+            raise ValueError(
+                f"event_phrases[{index}].module is only valid for module events"
+            )
+        if module and module not in ROLE_ORDER:
+            raise ValueError(f"event_phrases[{index}].module is not a valid module")
+        phrases.append(
+            {"event": event, "module": module, "text": text, "enabled": enabled}
+        )
+    return phrases
 
 
 def _normalize_base_url(value: Any, kind: str, label: str) -> str:
@@ -206,6 +273,16 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     modules_raw = raw.get("modules") or {}
     if not isinstance(modules_raw, dict):
         raise ValueError("modules must be an object")
+    legacy_wake_words: Any = None
+    wake_incoming = modules_raw.get("wake")
+    if isinstance(wake_incoming, dict):
+        wake_options = wake_incoming.get("options")
+        if isinstance(wake_options, dict) and "wake_words" in wake_options:
+            legacy_wake_words = wake_options["wake_words"]
+    if "wake_words" in raw:
+        config["wake_words"] = _normalize_wake_words(raw.get("wake_words"))
+    elif legacy_wake_words is not None:
+        config["wake_words"] = _normalize_wake_words(legacy_wake_words)
     for role in ROLE_ORDER:
         incoming = modules_raw.get(role)
         if incoming is None:
@@ -221,6 +298,8 @@ def normalize_config(raw: Any) -> dict[str, Any]:
             incoming = migrated
         config["modules"][role] = _apply_module(role, config["modules"][role], incoming)
     config["pipeline"] = _normalize_pipeline(raw.get("pipeline"), config["pipeline"])
+    if "event_phrases" in raw:
+        config["event_phrases"] = _normalize_event_phrases(raw.get("event_phrases"))
     return config
 
 
@@ -289,6 +368,21 @@ class SettingsStore:
         if "pipeline" in payload:
             candidate["pipeline"] = _normalize_pipeline(
                 payload["pipeline"], candidate["pipeline"]
+            )
+        if "wake_words" in payload:
+            candidate["wake_words"] = _normalize_wake_words(payload.get("wake_words"))
+        else:
+            # Older clients keep wake words inside the wake adapter options.
+            wake_payload = (modules or {}).get("wake")
+            if isinstance(wake_payload, dict):
+                legacy_options = wake_payload.get("options")
+                if isinstance(legacy_options, dict) and "wake_words" in legacy_options:
+                    candidate["wake_words"] = _normalize_wake_words(
+                        legacy_options.get("wake_words")
+                    )
+        if "event_phrases" in payload:
+            candidate["event_phrases"] = _normalize_event_phrases(
+                payload.get("event_phrases")
             )
         result = normalize_config(candidate)
         self._write(result)

@@ -12,7 +12,7 @@ SoulMate 是四个独立服务之间的**编排层**：KWS、ASR、Animus、Cosy
 | Animus | `http://127.0.0.1:7788` | 流式对话、Provider/模型、人格、会话与长期记忆 |
 | CosyVoice | `http://127.0.0.1:50000` | 已保存音色的 WAV 合成，音色列表 `/api/voices` |
 
-SoulMate 进程内主要有四块：`app.py`（FastAPI 与鉴权）、`SettingsStore`（配置）、`PipelineManager`（适配器、运行、监听、存储）和 `launcher.py`（本地模块启动命令与独立进程拉起）。HTTP 请求处理与后台运行共用同一个事件循环。所有下游调用由 `httpx.AsyncClient` 发出，适配器显式设置 `trust_env=False`，本地服务流量不经过系统代理。
+SoulMate 进程内主要有五块：`app.py`（FastAPI 与鉴权）、`SettingsStore`（配置）、`PipelineManager`（适配器、运行、监听、条件播报与存储）、`launcher.py`（本地模块启动命令与独立进程拉起）和 `keywords.py`（把唤醒词词表同步成 KWS 关键词文件）。HTTP 请求处理与后台运行共用同一个事件循环。所有下游调用由 `httpx.AsyncClient` 发出，适配器显式设置 `trust_env=False`，本地服务流量不经过系统代理。
 
 ## 请求生命周期
 
@@ -82,6 +82,8 @@ sequenceDiagram
 ## 配置：校验、脱敏与热切换
 
 - **加载与规范化**：`SettingsStore` 首次启动写入默认配置；已有文件经 `normalize_config()` 校验，加载时四个 role 之外的模块键会被忽略，`PUT` 更新时未知角色键则被拒绝；未知选项键被忽略，缺失字段使用默认值或当前值。每个 kind 的选项类型由 `OptionField` 声明并逐一校验：`text`/`textarea`、`boolean`（接受 true/false 等字符串）、`number`（范围与整数转换）、`select`、`list`（逗号/换行或数组）。非 `manual` 的 base URL 必须为 http/https；管线参数范围在 `DEFAULT_PIPELINE` 中固定（`retain_runs` 1–1000、`max_audio_mb` 1–200、`max_text_chars` 100–20000）。
+- **唤醒词词表**：`wake_words` 是配置顶层列表（最多 50 个、每个不超过 64 字符；不能含 `@`/`#`/`:` 或换行），默认 `["你好小智"]`；旧的 `modules.wake.options.wake_words` 在加载或更新时迁移到顶层。`strip_wake_prefix()` 使用这份词表，而不是适配器选项。`app.py` 的 `/api/wake-words/sync` 调用 `keywords.sync_kws_keywords()`：校验本地 KWS 项目的 `scripts/build-keywords.ps1` 与 `config/`，把词表写成 `config/keywords_raw.txt` 的 `词语 @标签` 行，以子进程运行 `build-keywords.ps1` 生成 `config/keywords.txt`；任一步失败都会把两个文件恢复为原内容。生成成功后 `PipelineManager._restart_local_kws_service()` 用 `launcher.find_kws_processes(port)` 找出属于该端口/命令行的 `kws.server` 进程（含可能残留的重复进程），用 `stop_local_processes()` 结束它们，再通过项目启动脚本重新拉起 KWS，并用 `/health` 等待就绪。**不能只调用 KWS 的 `/api/kernel/restart`**：它复用已缓存的 `WakeWordDetector`，不会重读 `keywords.txt`。服务未运行、重启后立即退出或 30 秒内未就绪时，文件仍保持更新，响应会带 `warning`。
+- **条件语句**：`event_phrases` 是配置顶层列表（最多 100 条；每条含 `event`、`module`、`text`、`enabled`）。`announcements.py` 中的 `EVENT_DEFS` 定义固定条件集合和哪些条件可按 `module` 细化；`event` 必须在集合内，`module` 只能用于 `module_launch`/`module_failed` 且为空或四个角色之一，`text` 非空且不超过 500 字符。`PUT /api/config` 对提交的整张表校验并替换；`GET /api/config` 另外返回 `event_options` 供面板渲染选项。
 - **模块更新**：`_apply_module()` 在 kind 变化时按新 kind 重建默认选项并保留旧 `api_key`，在 kind 不变时以当前选项为底覆盖提交值；`api_key` 留空表示不变，`clear_api_key: true` 才清空。地址去掉尾斜杠。
 - **本地启动配置**：`_apply_module()` 同样合并校验 `launch`；没有 `launch` 的旧配置在加载时从 `base_url` 推导 `host`/`port` 并补全。`project_path` / `runtime_path` 只做字符串规范化，实际存在性和可启动性在启动时校验；`host` 必须是 IP 或主机名，`port` 为 1–65535。修改 `launch` 不会停止已启动的模块进程。
 - **写入**：配置先写 `config.json.tmp` 再原子替换，并尝试 `chmod 600`；解析失败时把旧文件改名为 `config.broken-<时间戳>.json`，再用默认配置继续启动。
@@ -125,12 +127,18 @@ sequenceDiagram
 - 监听器把 `state`（`starting`/`watching`/`error`）、`cursor`、`last_poll_at`、`last_event_at`、`last_error`、`triggered` 暴露给 `/api/status`。每收到可提交录音会更新 `last_event_at` 和 `triggered`；拉取结果中的 `errors` 会合入 `last_error`，单条音频异常和入队异常也写入 `last_error`。
 - 取消监听任务使用 `asyncio.CancelledError` 直接传播；任务内部异常捕获后按有无基线等待 1 或 2 秒。停止服务时任务先被取消，再关闭适配器。
 
+## 条件播报（固定操作事件）
+
+`PipelineManager.emit_event(event, module="")` 在固定的操作点调用：`app.py` 的 lifespan 在启动完成时发出 `service_start`；关闭由 `__main__.py` 的 `SoulMateServer.shutdown()` 在 Uvicorn 关闭客户端连接**之前**调用 `announce_service_stop()` 发出 `service_stop`（lifespan 结束时再做一次幂等兜底，供不经该服务器类的其他宿主使用）；本地模块启动接口根据结果发出 `module_launch`/`module_failed`（带 `role`）；远端动作接口按动作发出 `kws_restart`/`kws_enable`/`kws_disable`/`persona_switch`/`model_default`/`session_reset`；监听器从正常状态进入错误时发出 `watcher_error`。有匹配且启用的配置条目时，随机选一条生成内存中的 announcement 记录。
+
+announcement 的音频不预先合成：浏览器每秒轮询 `GET /api/announcements`，接口在 `_announcement_lock` 下对未交付记录惰性调用当前 TTS 适配器（超时 15 秒）并把 WAV 写到 `data/audio/announce-<id>.wav`。合成失败会记录 `next_attempt_at` 并以递增间隔重试（最长等待 120 秒/10 次），成功后接口返回 `audio_url` 与文本，并把记录标记为已交付；`GET /api/announcements/{id}/audio` 返回音频，`POST /api/announcements/{id}/ack` 由页面在取到音频并尝试播放后确认。启动事件保留到页面首次轮询；关闭事件在关闭连接前发出，并通过 `wait_for_announcement_acks()` 最多等待 6 秒再继续 Uvicorn 关闭流程，因此页面关闭或浏览器拦截自动播放时不会补播。`POST /api/announcements/preview` 直接用当前 TTS 合成试听，不进入队列。所有 announcement 只存在内存，最多保留 100 条，服务启动时清理遗留的 `announce-*.wav`。
+
 ## 串行管线、阶段与持久化
 
 - 运行创建后状态为 `queued`，获取 `_run_lock` 后进入 `running`；每个阶段按 `input` → `asr` → `llm` → `tts` 推进，阶段状态为 `pending`、`running`、`done`、`failed` 或 `skipped`。文本输入的 ASR 为 `skipped`。失败会中止后续阶段，失败被归属到当时阶段（`_StageFailure`）；流式产生的 `partial_reply` 和已产生的文本/音频仍留在运行中。
 - 全局锁保证同一时刻只有一个运行执行，即使请求或 KWS 事件同时到达也只是排队。这是单用户本地应用的简化设计，也意味着 TTS 合成慢时会阻塞下一轮。
 - 所有运行和阶段转换都通过 `_save_run()` 原子写入 `data/runs/<id>.json`。启动加载时会扫描运行文件，把遗留的 `queued`/`running` 改判为 `failed`（“服务在运行完成前重启”）。取消任务也按同样方式标记失败。
-- 输入音频写入 `data/audio/<id>.input.<ext>`（扩展名由文件名或 content-type 确定，支持 WAV/MP3/M4A/WebM/OGG/FLAC 等）；合成结果固定写为 `<id>.output.wav`。`public_run()` 去掉内部 `input.file` 和 `output_file`，API 用 `input` / `output_audio_url` 暴露受控读取入口。
+- 输入音频写入 `data/audio/<id>.input.<ext>`（扩展名由文件名或 content-type 确定，支持 WAV/MP3/M4A/WebM/OGG/FLAC 等）；合成结果固定写为 `<id>.output.wav`。`public_run()` 去掉内部 `input.file` 和 `output_file`，API 用 `input` / `output_audio_url` 暴露受控读取入口。ASR 转写后的唤醒词剥离读取配置顶层 `wake_words`，不再读取 `wake.options.wake_words`。
 - 裁剪按 `retain_runs` 进行：优先删除最旧的终态（`succeeded`/`failed`）运行及其 JSON 和音频；没有终态可删时停止。裁剪发生在启动、每次运行结束和热切换配置后。`summary()` 按总运行、活动运行、成功、失败统计。
 - 运行记录没有数据库或索引，启动时读取全部 JSON 到内存，API 列表按 `created_at` 倒序；适合单用户、数百条以内的本地记录。
 
@@ -188,4 +196,4 @@ class PiperTTSAdapter(BaseAdapter):
 
 ## 已知边界
 
-运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘；本地项目启动只负责拉起独立进程，不提供停止/重启或进程状态跟踪，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。
+运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘；本地项目启动只负责拉起独立进程，不提供停止/重启或进程状态跟踪，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。条件播报只保存在进程内存中，依赖页面轮询与浏览器自动播放权限；唤醒词同步依赖本地 KWS 项目文件和 PowerShell 生成脚本，不管理 KWS 的其它关键词格式（增强分数、单关键词阈值）。完整重启 KWS 服务会按端口和 `kws.server` 命令行匹配进程，非本机地址或无法确认进程时只写文件并给出提示，不会贸然结束其它服务。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。

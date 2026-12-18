@@ -17,6 +17,7 @@
     overview: ['总览', '你的四个语音模块，正在一条链路上呼吸。'],
     studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过四个模块。'],
     modules: ['模块管理', '统一管理四个项目的连接、参数与远端设置。'],
+    announcements: ['条件语句', '在启动、关闭和特定操作发生时，播放你配置的固定语句。'],
     runs: ['运行记录', '每一次语音的来龙去脉都保存在本地。']
   };
   const state = {
@@ -24,7 +25,8 @@
     runs: [], runsSummary: null, selectedRole: 'wake', drafts: {}, remote: {},
     remoteErrors: {}, moduleLaunch: {}, moduleLaunchErrors: {}, activeRun: null, activeTimer: null, seenKws: new Set(),
     seenRuns: new Set(), autoplayed: new Set(), mic: null, micTimer: null,
-    recording: false, micStart: 0, runsSignature: '', loaded: false, autoPlay: false
+    recording: false, micStart: 0, runsSignature: '', loaded: false, autoPlay: false,
+    eventOptions: [], announcementPolling: false, lastAnnouncementAudio: '', lastAnnouncementObjectUrl: ''
   };
   let toastTimer = null;
   let pollingStarted = false;
@@ -157,7 +159,8 @@
       api_key: '',
       clear_api_key: false,
       has_api_key: module.has_api_key,
-      api_key_preview: module.api_key_preview
+      api_key_preview: module.api_key_preview,
+      wake_words: role === 'wake' ? ((state.config.wake_words || []).join('\n')) : ''
     };
   }
 
@@ -211,6 +214,7 @@
       const statusData = await request('/api/status');
       const runsData = await request('/api/runs?limit=50');
       state.adapters = adaptersData.roles || [];
+      state.eventOptions = configData.event_options || [];
       state.status = statusData;
       state.runs = runsData.runs || [];
       state.runsSummary = runsData.summary || null;
@@ -234,6 +238,8 @@
     pollingStarted = true;
     setInterval(refreshStatus, 5000);
     setInterval(pollRuns, 3000);
+    setInterval(pollAnnouncements, 1000);
+    pollAnnouncements();
   }
 
   async function refreshStatus() {
@@ -267,6 +273,7 @@
       renderPipelinePanel();
       loadRemote(state.selectedRole);
     }
+    if (state.view === 'announcements') renderAnnouncements();
     if (state.view === 'runs') renderRuns();
   }
 
@@ -414,6 +421,24 @@ function renderModuleTabs() {
     const launchInfo = kind && kind.launch ? kind.launch : { supported: false, project_hint: '', host_supported: false };
     const launchable = !!launchInfo.supported;
     const launchNote = launchable && !launchInfo.host_supported ? '<div class="launch-note">该模块的启动脚本固定监听 0.0.0.0；绑定 IP 仅用于同步上面的服务地址。</div>' : '';
+    const wakeWordsSection = role === 'wake' ? `
+        <div class="launch-section lexicon-section">
+          <div class="launch-head">
+            <div><span class="eyebrow">WAKE WORDS</span><h3>唤醒词词表</h3></div>
+            <span class="tiny-badge">${draft.kind === 'kws' ? '可同步到 KWS' : '仅用于剥离转写前缀'}</span>
+          </div>
+          <div class="field is-full">
+            <span class="field-label">唤醒词（每行一个）</span>
+            <textarea name="wake_words" rows="3" spellcheck="false" placeholder="你好小智">${esc(draft.wake_words || '')}</textarea>
+            <div class="help">SoulMate 用这份词表剥离转写开头的唤醒词。KWS 自己的关键词文件不会自动跟随这里；点击“同步并重启 KWS”会写入本地 KWS 项目的 <code>config/keywords_raw.txt</code>、重建关键词，并完整重启 KWS 服务进程（KWS 的“重启内核”会复用旧的关键词检测器，不会重载词表）。</div>
+          </div>
+          <div class="module-actions">
+            <button class="btn btn-ghost" type="button" id="wake-sync-btn" ${draft.kind === 'kws' ? '' : 'disabled'}>同步并重启 KWS</button>
+            <span class="spacer"></span>
+            <span class="hint">需要先在下方“本地项目启动”中填写 KWS 项目路径</span>
+          </div>
+          <div class="process-status" id="wake-sync-result"></div>
+        </div>` : '';
     const html = `
       <div class="module-head">
         <div><span class="eyebrow">MODULE / ${esc(role.toUpperCase())}</span><h2>${esc(meta.label)}</h2><p>${esc(meta.description)}</p></div>
@@ -453,6 +478,7 @@ function renderModuleTabs() {
           <span class="hint" id="module-dirty-hint"></span>
         </div>
         <div id="module-test-result" class="test-result" hidden></div>
+        ${wakeWordsSection}
         <div class="launch-section">
           <div class="launch-head">
             <div><span class="eyebrow">LOCAL LAUNCH</span><h3>本地项目启动</h3></div>
@@ -506,6 +532,7 @@ function renderModuleTabs() {
     if (field('launch_host')) draft.launch.host = field('launch_host').value.trim();
     if (field('launch_port')) draft.launch.port = Number(field('launch_port').value);
     if (field('launch_runtime_path')) draft.launch.runtime_path = field('launch_runtime_path').value.trim();
+    if (role === 'wake' && field('wake_words')) draft.wake_words = field('wake_words').value;
     const optionsText = field('options_json') ? field('options_json').value : '{}';
     try {
       const parsed = JSON.parse(optionsText || '{}');
@@ -525,8 +552,12 @@ function renderModuleTabs() {
     const module = { kind: draft.kind, enabled: draft.enabled, base_url: draft.base_url, options: draft.options, launch: draft.launch };
     if (draft.api_key) module.api_key = draft.api_key;
     if (draft.clear_api_key) module.clear_api_key = true;
+    const payload = { modules: { [role]: module } };
+    if (role === 'wake') {
+      payload.wake_words = String(draft.wake_words || '').split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+    }
     try {
-      const data = await request('/api/config', { method: 'PUT', body: { modules: { [role]: module } } });
+      const data = await request('/api/config', { method: 'PUT', body: payload });
       state.config = data.config;
       initDraft(role);
       renderModuleTabs();
@@ -542,6 +573,37 @@ function renderModuleTabs() {
     } catch (err) {
       if (err.message !== '需要访问令牌') toast(err.message, 'error');
       return false;
+    }
+  }
+
+  async function syncWakeWords() {
+    if (!(await saveModule(true))) return;
+    const button = $('#wake-sync-btn');
+    const box = $('#wake-sync-result');
+    if (button) { button.disabled = true; button.textContent = '同步中…'; }
+    if (box) box.innerHTML = '<div class="launch-note">正在写入 KWS 关键词并重建，请稍候…</div>';
+    try {
+      const data = await request('/api/wake-words/sync', { method: 'POST' });
+      const sync = data.sync || {};
+      if (box) {
+        const words = (sync.wake_words || []).map(esc).join(' / ');
+        const pids = (sync.pids || []).join(', ');
+        const badge = sync.restarted ? '已重建并重启 KWS 服务' : '已写入词表，服务未重启';
+        const badgeClass = sync.restarted ? (sync.warning ? 'warn' : 'ok') : 'warn';
+        box.innerHTML = `<div class="process-head"><span class="badge ${badgeClass}">${badge}</span><span class="process-meta">${words}${pids ? ` · 停止 PID ${esc(pids)}` : ''}</span></div>${sync.warning ? `<div class="error-banner">${esc(sync.warning)}</div>` : ''}<div class="launch-note">raw：<code>${esc(sync.raw_file || '')}</code><br>generated：<code>${esc(sync.keywords_file || '')}</code></div>${sync.output ? `<pre class="process-log">${esc(sync.output)}</pre>` : ''}`;
+      }
+      if (sync.restarted) {
+        toast(sync.warning ? 'KWS 服务已重启，但尚未确认就绪，请查看提示' : '唤醒词已同步并重启 KWS 服务', sync.warning ? 'error' : undefined);
+        loadRemote('wake');
+        refreshStatus();
+      } else {
+        toast('唤醒词已写入 KWS，但服务未重启，请查看提示', 'error');
+      }
+    } catch (err) {
+      if (box) box.innerHTML = `<div class="error-banner">${esc(err.message)}</div>`;
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+    } finally {
+      if (button) { button.disabled = false; button.textContent = '同步并重启 KWS'; }
     }
   }
 
@@ -850,6 +912,196 @@ function renderStudioRecent() {
     }
   }
 
+  function eventDef(key) {
+    return state.eventOptions.find((item) => item.key === key) || null;
+  }
+
+  function phraseRowHtml(phrase) {
+    const item = phrase || {};
+    const fallback = state.eventOptions[0] ? state.eventOptions[0].key : 'service_start';
+    const eventKey = item.event || fallback;
+    const def = eventDef(eventKey);
+    const eventOptions = state.eventOptions.map((option) => `<option value="${esc(option.key)}" ${option.key === eventKey ? 'selected' : ''}>${esc(option.label)}</option>`).join('');
+    const moduleOptions = `<option value="">任意模块</option>` + ROLES.map((role) => `<option value="${role}" ${item.module === role ? 'selected' : ''}>${esc(ROLE_SHORT[role])}</option>`).join('');
+    return `<div class="phrase-row" data-phrase-row>
+      <div class="phrase-row-head">
+        <label class="check-line"><input type="checkbox" data-field="enabled" ${item.enabled === false ? '' : 'checked'}><span>启用</span></label>
+        <div class="phrase-row-actions">
+          <button class="btn btn-ghost btn-sm" type="button" data-preview-phrase>试听</button>
+          <button class="text-btn" type="button" data-remove-phrase>删除</button>
+        </div>
+      </div>
+      <div class="form-grid phrase-grid">
+        <div class="field">
+          <span class="field-label">固定条件</span>
+          <select data-field="event">${eventOptions}</select>
+          <div class="help" data-event-help>${esc(def ? def.detail : '')}</div>
+        </div>
+        <div class="field" data-module-field ${def && def.module_scoped ? '' : 'hidden'}>
+          <span class="field-label">限定模块</span>
+          <select data-field="module">${moduleOptions}</select>
+          <div class="help">留空表示任意模块。</div>
+        </div>
+        <div class="field is-full">
+          <span class="field-label">播放语句</span>
+          <textarea rows="2" maxlength="500" data-field="text" placeholder="例如：SoulMate 已启动，随时待命。">${esc(item.text || '')}</textarea>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderAnnouncements() {
+    const wrap = $('#announcement-rows');
+    if (!wrap || !state.config) return;
+    const phrases = state.config.event_phrases || [];
+    if (!phrases.length) {
+      wrap.innerHTML = '<div class="empty-state"><p>还没有条件语句。点击右上角“新增语句”，选择固定条件并填写要播放的句子。</p></div>';
+      return;
+    }
+    wrap.innerHTML = phrases.map(phraseRowHtml).join('');
+  }
+
+  function appendPhraseRow() {
+    const wrap = $('#announcement-rows');
+    if (!wrap) return;
+    const empty = $('.empty-state', wrap);
+    if (empty) empty.remove();
+    wrap.insertAdjacentHTML('beforeend', phraseRowHtml({ event: state.eventOptions[0] ? state.eventOptions[0].key : 'service_start', module: '', text: '', enabled: true }));
+    const rows = $$('[data-phrase-row]', wrap);
+    const row = rows[rows.length - 1];
+    const textarea = row ? row.querySelector('[data-field="text"]') : null;
+    if (textarea) textarea.focus();
+  }
+
+  async function saveAnnouncements() {
+    const form = $('#announcement-form');
+    if (!form) return;
+    const phrases = [];
+    let missing = false;
+    $$('[data-phrase-row]', form).forEach((row) => {
+      const eventSelect = row.querySelector('[data-field="event"]');
+      const textField = row.querySelector('[data-field="text"]');
+      const enabledField = row.querySelector('[data-field="enabled"]');
+      const moduleField = row.querySelector('[data-field="module"]');
+      const text = textField ? textField.value.trim() : '';
+      row.classList.toggle('is-invalid', !text);
+      if (!text) { missing = true; return; }
+      const eventKey = eventSelect ? eventSelect.value : 'service_start';
+      const def = eventDef(eventKey);
+      phrases.push({
+        event: eventKey,
+        module: def && def.module_scoped && moduleField ? moduleField.value : '',
+        text,
+        enabled: !!(enabledField && enabledField.checked)
+      });
+    });
+    if (missing) { toast('请填写每条语句的文本，或删除空行', 'error'); return; }
+    try {
+      const data = await request('/api/config', { method: 'PUT', body: { event_phrases: phrases } });
+      state.config = data.config;
+      renderAnnouncements();
+      toast('条件语句已保存');
+    } catch (err) {
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+    }
+  }
+
+  async function previewPhrase(button) {
+    const row = button.closest('[data-phrase-row]');
+    const field = row ? row.querySelector('[data-field="text"]') : null;
+    const text = field ? field.value.trim() : '';
+    if (!text) { toast('先填写要试听的语句', 'error'); if (field) field.focus(); return; }
+    const original = button.textContent;
+    button.disabled = true;
+    button.textContent = '合成中…';
+    try {
+      const response = await fetch('/api/announcements/preview', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ text })
+      });
+      if (response.status === 401) { openTokenModal('这个 SoulMate 实例需要访问令牌。'); throw new Error('需要访问令牌'); }
+      if (!response.ok) {
+        let detail = `请求失败 (${response.status})`;
+        try { const data = await response.json(); if (data && data.detail) detail = data.detail; } catch (err) { /* ignore */ }
+        throw new Error(detail);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.addEventListener('ended', () => URL.revokeObjectURL(url));
+      await audio.play();
+    } catch (err) {
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+    } finally {
+      button.disabled = false;
+      button.textContent = original;
+    }
+  }
+
+  function showAnnouncementBar(text) {
+    const bar = $('#announcement-bar');
+    const label = $('#announcement-text');
+    if (!bar || !label) return;
+    label.textContent = text || '';
+    bar.hidden = false;
+  }
+
+  async function fetchAudioBlob(url) {
+    const response = await fetch(url, { headers: authHeaders() });
+    if (response.status === 401) { openTokenModal('这个 SoulMate 实例需要访问令牌。'); throw new Error('需要访问令牌'); }
+    if (!response.ok) throw new Error(`音频请求失败 (${response.status})`);
+    return response.blob();
+  }
+
+  async function handleAnnouncement(item) {
+    showAnnouncementBar(item.text || '');
+    if (item.audio_url) {
+      try {
+        const blob = await fetchAudioBlob(item.audio_url);
+        if (state.lastAnnouncementObjectUrl) URL.revokeObjectURL(state.lastAnnouncementObjectUrl);
+        const url = URL.createObjectURL(blob);
+        state.lastAnnouncementObjectUrl = url;
+        state.lastAnnouncementAudio = new Audio(url);
+        try {
+          await state.lastAnnouncementAudio.play();
+        } catch (err) {
+          toast('浏览器阻止了自动播放，点击页面顶部的“重播”。');
+        }
+      } catch (err) {
+        if (err.message !== '需要访问令牌') toast('条件播报播放失败：' + err.message, 'error');
+      }
+    } else {
+      state.lastAnnouncementAudio = null;
+      if (item.error) toast('条件播报合成失败：' + item.error, 'error');
+    }
+    try { await request(`/api/announcements/${item.id}/ack`, { method: 'POST' }); } catch (err) { /* best effort */ }
+  }
+
+  function replayAnnouncement() {
+    if (!state.lastAnnouncementAudio) return;
+    try {
+      state.lastAnnouncementAudio.currentTime = 0;
+      const played = state.lastAnnouncementAudio.play();
+      if (played && played.catch) played.catch(() => toast('无法播放，请检查浏览器音频权限', 'error'));
+    } catch (err) {
+      toast('无法播放，请检查浏览器音频权限', 'error');
+    }
+  }
+
+  async function pollAnnouncements() {
+    if (!state.loaded || state.announcementPolling) return;
+    state.announcementPolling = true;
+    try {
+      const data = await request('/api/announcements');
+      for (const item of (data.events || [])) await handleAnnouncement(item);
+    } catch (err) {
+      /* keep polling; token modal already handles 401 */
+    } finally {
+      state.announcementPolling = false;
+    }
+  }
+
   function setActiveRun(run, allowAutoplay = false) {
     clearInterval(state.activeTimer);
     state.activeTimer = null;
@@ -1002,6 +1254,23 @@ function onClick(event) {
     if (event.target.closest('[data-retry-boot]')) { boot(); return; }
     if (event.target.closest('#module-test-btn')) { testModule(); return; }
     if (event.target.closest('#module-start-btn')) { launchModule(); return; }
+    if (event.target.closest('#wake-sync-btn')) { syncWakeWords(); return; }
+    if (event.target.closest('#announcement-add-btn')) { appendPhraseRow(); return; }
+    const removePhrase = event.target.closest('[data-remove-phrase]');
+    if (removePhrase) {
+      const row = removePhrase.closest('[data-phrase-row]');
+      if (row) row.remove();
+      if (!$$('[data-phrase-row]').length) renderAnnouncements();
+      return;
+    }
+    const previewBtn = event.target.closest('[data-preview-phrase]');
+    if (previewBtn) { previewPhrase(previewBtn); return; }
+    if (event.target.closest('#announcement-replay')) { replayAnnouncement(); return; }
+    if (event.target.closest('#announcement-dismiss')) {
+      const bar = $('#announcement-bar');
+      if (bar) bar.hidden = true;
+      return;
+    }
     const kernel = event.target.closest('[data-kernel-action]');
     if (kernel) { remoteAction('wake', { action: kernel.dataset.kernelAction }); return; }
     if (event.target.closest('#animus-switch-persona')) {
@@ -1047,6 +1316,11 @@ async function onSubmit(event) {
     if (form.id === 'module-form') {
       event.preventDefault();
       await saveModule();
+      return;
+    }
+    if (form.id === 'announcement-form') {
+      event.preventDefault();
+      await saveAnnouncements();
       return;
     }
     if (form.id === 'kws-remote-form') {
@@ -1100,6 +1374,17 @@ async function onSubmit(event) {
       draft.api_key = '';
       draft.clear_api_key = false;
       renderModuleForm();
+      return;
+    }
+    if (target.matches('#announcement-rows select[data-field="event"]')) {
+      const row = target.closest('[data-phrase-row]');
+      const def = eventDef(target.value);
+      if (row) {
+        const moduleField = row.querySelector('[data-module-field]');
+        const help = row.querySelector('[data-event-help]');
+        if (moduleField) moduleField.hidden = !(def && def.module_scoped);
+        if (help) help.textContent = def ? def.detail : '';
+      }
       return;
     }
     if (target.matches('#module-form [data-launch-sync]')) {

@@ -34,6 +34,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
           <span>模块管理</span>
         </button>
+        <button class="nav-btn" data-view="announcements">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4M8 8v8M12 5v14M16 8v8M20 10v4"/></svg>
+          <span>条件语句</span>
+        </button>
         <button class="nav-btn" data-view="runs">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
           <span>运行记录</span>
@@ -63,6 +67,13 @@
           <span class="status-dot"></span><span>连接中…</span>
         </div>
       </header>
+
+      <div class="announcement-bar" id="announcement-bar" hidden>
+        <span class="announcement-kicker">条件播报</span>
+        <span class="announcement-text" id="announcement-text"></span>
+        <button class="btn btn-ghost btn-sm" type="button" id="announcement-replay">重播</button>
+        <button class="text-btn" type="button" id="announcement-dismiss">收起</button>
+      </div>
 
       <section class="view is-active" id="view-overview" data-view-panel="overview">
         <div id="overview-content" class="overview-content"></div>
@@ -156,6 +167,27 @@
           <div class="card remote-card" id="remote-panel"></div>
         </div>
         <div class="card pipeline-panel" id="pipeline-panel"></div>
+      </section>
+
+      <section class="view" id="view-announcements" data-view-panel="announcements">
+        <div class="section-heading">
+          <div>
+            <span class="eyebrow">EVENT PHRASES</span>
+            <h2>特定操作发生时，播放一句话</h2>
+            <p>条件由 SoulMate 固定提供，和说话内容无关。每个条件下可以配置多条语句，触发时随机选择一条；保存后立即生效，播放使用已配置的 TTS（CosyVoice / OpenAI TTS）。</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="announcement-add-btn" type="button">新增语句</button>
+        </div>
+        <div class="card announcement-card">
+          <form id="announcement-form">
+            <div id="announcement-rows" class="announcement-rows"></div>
+            <div class="module-actions">
+              <button class="btn btn-primary" type="submit">保存条件语句</button>
+              <span class="spacer"></span>
+              <span class="hint">服务启动/关闭等事件由后端触发，页面自动播放。</span>
+            </div>
+          </form>
+        </div>
       </section>
 
       <section class="view" id="view-runs" data-view-panel="runs">

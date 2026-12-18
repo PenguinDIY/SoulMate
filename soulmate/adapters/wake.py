@@ -71,13 +71,6 @@ class KWSWakeAdapter(BaseAdapter):
                 default=True,
                 help="Remove a configured wake word when ASR text starts with it.",
             ),
-            OptionField(
-                key="wake_words",
-                label="Wake words",
-                type="list",
-                default=["你好小智"],
-                help="One phrase per line or separated by commas.",
-            ),
         ]
 
     async def health(self) -> HealthResult:

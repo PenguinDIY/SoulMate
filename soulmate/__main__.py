@@ -14,6 +14,19 @@ from . import __version__
 from .app import create_app
 
 
+class SoulMateServer(uvicorn.Server):
+    """Emit the stop announcement before Uvicorn closes client connections."""
+
+    async def shutdown(self, sockets=None) -> None:  # type: ignore[override]
+        manager = getattr(getattr(self.config.app, "state", None), "manager", None)
+        if manager is not None:
+            try:
+                await manager.announce_service_stop()
+            except Exception:  # noqa: BLE001 - shutdown must still proceed
+                pass
+        await super().shutdown(sockets)
+
+
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(
@@ -32,7 +45,8 @@ def main() -> None:
     print(f"SoulMate {__version__} -> {url}")
     if args.open:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="info")
+    SoulMateServer(config).run()
 
 
 if __name__ == "__main__":

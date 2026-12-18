@@ -9,6 +9,7 @@ import sys
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,6 +24,8 @@ from soulmate.config import (
     default_config,
     normalize_config,
 )
+from soulmate.keywords import KeywordSyncError, keyword_lines, sync_kws_keywords
+import soulmate.keywords as keywords_module
 from soulmate.launcher import (
     LaunchCommand,
     LaunchError,
@@ -30,6 +33,7 @@ from soulmate.launcher import (
     launch_module,
 )
 import soulmate.launcher as launcher_module
+import soulmate.pipeline as pipeline_module
 
 ROLES = ("wake", "asr", "llm", "tts")
 
@@ -298,6 +302,188 @@ def test_default_and_environment_configuration(monkeypatch, tmp_path):
     assert (tmp_path / "data" / "config.json").is_file()
 
 
+def test_wake_word_lexicon_is_top_level_and_migrates_legacy_options(tmp_path):
+    store = SettingsStore(tmp_path / "data")
+    assert store.config["wake_words"] == ["你好小智"]
+    assert store.config["event_phrases"] == []
+
+    legacy = default_config()
+    legacy.pop("wake_words", None)
+    legacy["modules"]["wake"]["options"]["wake_words"] = ["奶糖", "小智"]
+    migrated = normalize_config(legacy)
+    assert migrated["wake_words"] == ["奶糖", "小智"]
+
+    with pytest.raises(ValueError):
+        store.update({"wake_words": ["bad@word"]})
+    with pytest.raises(ValueError):
+        store.update({"wake_words": ["a", "a" * 65]})
+    updated = store.update({"wake_words": "甲\n乙\n甲"})
+    assert updated["wake_words"] == ["甲", "乙"]
+    assert store.config["wake_words"] == ["甲", "乙"]
+
+
+def test_event_phrase_config_validation(tmp_path):
+    store = SettingsStore(tmp_path / "data")
+    before = store.config
+    with pytest.raises(ValueError):
+        store.update({"event_phrases": "not a list"})
+    with pytest.raises(ValueError):
+        store.update({"event_phrases": [{"event": "unknown", "text": "x"}]})
+    with pytest.raises(ValueError):
+        store.update({"event_phrases": [{"event": "service_start", "text": "  "}]})
+    with pytest.raises(ValueError):
+        store.update(
+            {"event_phrases": [{"event": "service_start", "module": "wake", "text": "x"}]}
+        )
+    with pytest.raises(ValueError):
+        store.update(
+            {"event_phrases": [{"event": "module_launch", "module": "bogus", "text": "x"}]}
+        )
+    assert store.config == before
+
+    updated = store.update(
+        {
+            "event_phrases": [
+                {"event": "service_start", "text": " 你好 ", "enabled": False},
+                {
+                    "event": "module_launch",
+                    "module": "wake",
+                    "text": "唤醒模块已启动",
+                },
+            ]
+        }
+    )
+    assert updated["event_phrases"] == [
+        {"event": "service_start", "module": "", "text": "你好", "enabled": False},
+        {
+            "event": "module_launch",
+            "module": "wake",
+            "text": "唤醒模块已启动",
+            "enabled": True,
+        },
+    ]
+
+
+def test_keyword_lines_and_kws_sync(tmp_path, monkeypatch):
+    assert keyword_lines(["你好小智", "奶糖"]) == "你好小智 @你好小智\n奶糖 @奶糖\n"
+    with pytest.raises(KeywordSyncError):
+        keyword_lines(["bad@word"])
+    with pytest.raises(KeywordSyncError):
+        keyword_lines([])
+
+    project = tmp_path / "KWS"
+    (project / "config").mkdir(parents=True)
+    (project / "scripts").mkdir()
+    raw_file = project / "config" / "keywords_raw.txt"
+    generated = project / "config" / "keywords.txt"
+    raw_file.write_text("old @old\n", encoding="utf-8")
+    generated.write_text("old tokens\n", encoding="utf-8")
+    script = project / "scripts" / "build-keywords.ps1"
+    script.write_text("", encoding="utf-8")
+    module = {"kind": "kws", "launch": {"project_path": str(project)}}
+
+    monkeypatch.setattr(keywords_module, "_find_powershell", lambda: "powershell.exe")
+    commands = []
+
+    def success_run(command, **kwargs):
+        commands.append(command)
+        generated.write_text("new tokens\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout=b"generated 2 keywords")
+
+    monkeypatch.setattr(keywords_module.subprocess, "run", success_run)
+    result = sync_kws_keywords(module, ["你好", "奶糖"])
+    assert raw_file.read_text(encoding="utf-8") == "你好 @你好\n奶糖 @奶糖\n"
+    assert generated.read_text(encoding="utf-8") == "new tokens\n"
+    assert result["wake_words"] == ["你好", "奶糖"]
+    assert str(script) in commands[0]
+    assert commands[0][0] == "powershell.exe"
+
+    def failing_run(command, **kwargs):
+        return SimpleNamespace(returncode=1, stdout=b"text2token failed")
+
+    previous_raw = raw_file.read_bytes()
+    previous_generated = generated.read_bytes()
+    monkeypatch.setattr(keywords_module.subprocess, "run", failing_run)
+    with pytest.raises(KeywordSyncError):
+        sync_kws_keywords(module, ["新词"])
+    assert raw_file.read_bytes() == previous_raw
+    assert generated.read_bytes() == previous_generated
+
+
+def test_wake_word_sync_restarts_the_kws_service_process(tmp_path, monkeypatch):
+    store = make_store(tmp_path, wake_kind="kws", wake_enabled=False)
+    store.update({"wake_words": ["奶糖", "糖糖"]})
+    app = make_app(store)
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "sync_kws_keywords",
+        lambda module, words: {
+            "project_path": str(tmp_path),
+            "raw_file": "keywords_raw.txt",
+            "keywords_file": "keywords.txt",
+            "wake_words": list(words),
+            "output": "",
+        },
+    )
+    discovery = {"calls": 0}
+
+    def fake_find(port):
+        discovery["calls"] += 1
+        return [111, 222] if discovery["calls"] == 1 else []
+
+    stopped = []
+    monkeypatch.setattr(pipeline_module, "find_kws_processes", fake_find)
+    monkeypatch.setattr(
+        pipeline_module,
+        "stop_local_processes",
+        lambda pids: stopped.extend(pids) or [],
+    )
+    launched = {}
+    monkeypatch.setattr(
+        pipeline_module,
+        "launch_module",
+        lambda role, module, log_dir: launched.update(
+            {"role": role, "log_dir": str(log_dir)}
+        )
+        or {"state": "running", "pid": 333, "log_path": "logs/wake.log"},
+    )
+
+    with TestClient(app) as client:
+        response = client.post("/api/wake-words/sync")
+        assert response.status_code == 200, response.text
+        sync = response.json()["sync"]
+        assert sync["restarted"] is True
+        assert sync["pids"] == [111, 222]
+        assert sync["wake_words"] == ["奶糖", "糖糖"]
+        assert stopped == [111, 222]
+        assert launched == {"role": "wake", "log_dir": str(tmp_path / "data" / "logs")}
+
+
+def test_wake_word_sync_returns_warning_when_kws_is_not_running(tmp_path, monkeypatch):
+    store = make_store(tmp_path, wake_kind="kws", wake_enabled=False)
+    app = make_app(store)
+    monkeypatch.setattr(
+        pipeline_module,
+        "sync_kws_keywords",
+        lambda module, words: {
+            "project_path": str(tmp_path),
+            "raw_file": "keywords_raw.txt",
+            "keywords_file": "keywords.txt",
+            "wake_words": list(words),
+            "output": "",
+        },
+    )
+    monkeypatch.setattr(pipeline_module, "find_kws_processes", lambda port: [])
+    with TestClient(app) as client:
+        response = client.post("/api/wake-words/sync")
+        assert response.status_code == 200, response.text
+        sync = response.json()["sync"]
+        assert sync["restarted"] is False
+        assert "not" in sync["warning"].lower() or "No KWS service" in sync["warning"]
+        assert sync["pids"] == []
+
+
 def test_config_update_validation_and_ignored_unknown_options(tmp_path):
     store = SettingsStore(tmp_path / "data")
     before = store.config
@@ -406,6 +592,10 @@ def test_metadata_health_and_remote_endpoints(tmp_path):
         config = client.get("/api/config").json()
         assert config["auth_required"] is False
         assert "api_key" not in config["config"]["modules"]["asr"]
+        assert config["config"]["wake_words"] == ["你好小智"]
+        assert {"service_start", "service_stop", "module_launch"} <= {
+            item["key"] for item in config["event_options"]
+        }
 
         status = client.get("/api/status").json()
         modules = {module["role"]: module for module in status["modules"]}
@@ -487,6 +677,69 @@ def test_audio_pipeline_strips_wake_word(tmp_path):
         fetched = client.get(run["input"]["audio_url"])
         assert fetched.status_code == 200 and fetched.content == audio
         assert tts.texts == ["好的"]
+
+
+def test_custom_wake_word_lexicon_is_used_for_stripping(tmp_path):
+    store = make_store(tmp_path, wake_kind="kws", wake_enabled=False)
+    store.update({"wake_words": ["奶糖"]})
+    asr = FakeASR(text="奶糖，今天天气真好。")
+    app = make_app(store, {"asr": asr, "llm": FakeLLM(content="好的"), "tts": FakeTTS()})
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/pipeline/audio",
+            files={"file": ("clip.wav", make_wav(0.25), "audio/wav")},
+        )
+        assert response.status_code == 200, response.text
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert run["transcript"] == "今天天气真好。"
+
+
+def test_event_announcements_synthesize_play_and_ack(tmp_path):
+    store = make_store(tmp_path)
+    store.update(
+        {
+            "event_phrases": [
+                {"event": "service_start", "text": "欢迎回来"},
+                {
+                    "event": "module_launch",
+                    "module": "wake",
+                    "text": "唤醒模块已启动",
+                },
+                {
+                    "event": "module_launch",
+                    "module": "asr",
+                    "text": "识别模块已启动",
+                },
+            ]
+        }
+    )
+    tts = FakeTTS()
+    app = make_app(store, {"tts": tts})
+    with TestClient(app) as client:
+        events = client.get("/api/announcements").json()["events"]
+        assert len(events) == 1
+        started = events[0]
+        assert started["event"] == "service_start"
+        assert started["text"] == "欢迎回来"
+        assert started["audio_url"] == f"/api/announcements/{started['id']}/audio"
+        audio = client.get(started["audio_url"])
+        assert audio.status_code == 200 and audio.content.startswith(b"RIFF")
+        assert client.post(f"/api/announcements/{started['id']}/ack").status_code == 200
+        assert client.get("/api/announcements").json()["events"] == []
+
+        assert app.state.manager.emit_event("module_launch", "wake") is not None
+        events = client.get("/api/announcements").json()["events"]
+        assert len(events) == 1
+        assert events[0]["module"] == "wake"
+        assert events[0]["text"] == "唤醒模块已启动"
+
+        preview = client.post("/api/announcements/preview", json={"text": "试听一句"})
+        assert preview.status_code == 200
+        assert preview.content.startswith(b"RIFF")
+        assert tts.texts == ["欢迎回来", "唤醒模块已启动", "试听一句"]
+        assert client.get("/api/announcements/999/audio").status_code == 404
+        assert client.post("/api/announcements/999/ack").status_code == 404
 
 
 def test_input_validation(tmp_path):
