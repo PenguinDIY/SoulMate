@@ -561,3 +561,14 @@ code { font-family: var(--mono); font-size: 0.92em; color: var(--accent-2); }
 .phrase-text-field textarea { min-height: 66px; }
 
 .announcement-hint { flex: 1 1 100%; color: var(--warn); font-size: 11.5px; }
+
+/* ---------- bulk module actions and service shutdown ---------- */
+.text-btn.danger { color: #ff9aa8; }
+.text-btn.danger:hover { color: var(--err); }
+.heading-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; flex: none; }
+.bulk-module-result { margin-bottom: 16px; }
+.bulk-module-result .card-head { margin-bottom: 12px; }
+.bulk-results { display: flex; flex-direction: column; gap: 9px; }
+.bulk-result-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: rgba(8, 14, 27, 0.42); }
+.bulk-result-title { display: flex; align-items: center; gap: 9px; }
+.bulk-result-message { color: var(--muted); font-size: 12px; }

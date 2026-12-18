@@ -51,6 +51,7 @@
         </div>
         <div class="sidebar-actions">
           <button class="text-btn" id="sidebar-token-btn" type="button">访问令牌</button>
+          <button class="text-btn danger" id="shutdown-service-btn" type="button">退出服务</button>
           <a class="text-btn" href="https://github.com/PenguinDIY/SoulMate" target="_blank" rel="noreferrer">GitHub ↗</a>
         </div>
         <span class="version" id="sidebar-version">v0.1.0</span>
@@ -159,9 +160,14 @@
           <div>
             <span class="eyebrow">MODULES</span>
             <h2>统一管理四个模块</h2>
-            <p>每个模块都可以换适配器、改连接地址、调管线参数。保存后热切换，不需要重启 SoulMate。</p>
+            <p>每个模块都可以换适配器、改连接地址、调管线参数。保存后热切换，不需要重启 SoulMate。一键启动/关闭使用已保存的本地项目配置。</p>
+          </div>
+          <div class="heading-actions">
+            <button class="btn btn-primary btn-sm" id="start-all-modules-btn" type="button">一键启动</button>
+            <button class="btn btn-ghost btn-sm" id="stop-all-modules-btn" type="button">一键关闭</button>
           </div>
         </div>
+        <div class="card bulk-module-result" id="bulk-module-result" hidden></div>
         <div class="module-tabs" id="module-tabs" role="tablist" aria-label="模块"></div>
         <div class="module-layout">
           <div class="card" id="module-form-wrap"></div>

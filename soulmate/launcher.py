@@ -29,6 +29,10 @@ class LaunchSpec:
     marker: str
     project_hint: str
     host_supported: bool = True
+    process_pattern: str = ""
+
+    def matches(self, value: str) -> bool:
+        return bool(self.process_pattern) and re.search(self.process_pattern, value) is not None
 
 
 LAUNCH_SPECS: dict[tuple[str, str], LaunchSpec] = {
@@ -36,22 +40,26 @@ LAUNCH_SPECS: dict[tuple[str, str], LaunchSpec] = {
         mode="powershell",
         marker="scripts/start-kws.ps1",
         project_hint="KWS 仓库根目录（包含 scripts/start-kws.ps1）",
+        process_pattern=r"kws\.server",
     ),
     ("asr", "asr"): LaunchSpec(
         mode="powershell",
         marker="scripts/start-asr.ps1",
         project_hint="ASR 仓库根目录（包含 scripts/start-asr.ps1）",
+        process_pattern=r"app\.server",
     ),
     ("llm", "animus"): LaunchSpec(
         mode="node",
         marker="src/server.js",
         project_hint="Animus 仓库根目录（包含 src/server.js）",
+        process_pattern=r"src[\\/]server\.js",
     ),
     ("tts", "cosyvoice"): LaunchSpec(
         mode="powershell",
         marker="local/start-webui.ps1",
         project_hint="CosyVoice 仓库根目录（包含 local/start-webui.ps1）",
         host_supported=False,
+        process_pattern=r"webui\.py",
     ),
 }
 
@@ -305,31 +313,44 @@ def _run_output(command: list[str], timeout: float = 10.0) -> tuple[int, str]:
     return completed.returncode, _decode_output(completed.stdout or b"")
 
 
-def find_kws_processes(port: int) -> list[int]:
-    """Find local KWS service processes listening on or bound to *port*.
+def _ps_literal(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
 
-    ``KWSKernel.restart()`` reuses its cached WakeWordDetector, so keyword
-    files only reload when the whole KWS service process restarts.  The search
-    is restricted to processes whose command line identifies ``kws.server`` to
-    avoid stopping an unrelated service that happens to own the same port.
+
+def find_service_processes(
+    port: int, pattern: str, project_path: str = ""
+) -> list[int]:
+    """Find local service processes listening on *port* or bound to it.
+
+    Candidates are restricted to Python/Node processes whose command line
+    matches *pattern* (or contains *project_path*) so a misconfigured port does
+    not stop an unrelated service. Additional processes with the same
+    ``--port`` argument are included for duplicate/stale instances.
     """
     port = int(port)
     if port < 1 or port > 65535:
         raise LaunchError("Port must be between 1 and 65535")
+    if not pattern:
+        raise LaunchError("A process command-line pattern is required")
+    project = str(project_path or "").strip()
     pids: set[int] = set()
     if os.name == "nt":
         powershell = _find_powershell()
         script = (
             "$pids = @(); "
+            f"$pattern = {_ps_literal(pattern)}; "
+            f"$project = {_ps_literal(project)}; "
             f"$listeners = Get-NetTCPConnection -LocalPort {port} -State Listen "
             "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique; "
             "foreach ($pidValue in $listeners) { "
             "$proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $pidValue) "
             "-ErrorAction SilentlyContinue; "
-            "if ($proc -and $proc.Name -match 'python' -and $proc.CommandLine -match 'kws\\.server') "
+            "if ($proc -and $proc.Name -match 'python|node' -and "
+            "($proc.CommandLine -match $pattern -or ($project -and $proc.CommandLine -like ('*' + $project + '*')))) "
             "{ $pids += [int]$pidValue } }; "
             "$owned = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { "
-            "$_.Name -match 'python' -and $_.CommandLine -match 'kws\\.server' -and "
+            "$_.Name -match 'python|node' -and "
+            "($_.CommandLine -match $pattern -or ($project -and $_.CommandLine -like ('*' + $project + '*'))) -and "
             f"$_.CommandLine -match '(^|\\s)--port\\s+{port}(\\s|$)' }}; "
             "foreach ($proc in $owned) { $pids += [int]$proc.ProcessId }; "
             "$pids | Sort-Object -Unique"
@@ -351,24 +372,32 @@ def find_kws_processes(port: int) -> list[int]:
             if len(parts) != 3 or not parts[0].isdigit():
                 continue
             pid = int(parts[0])
-            comm_map[pid] = parts[1]
+            comm = parts[1].lower()
+            comm_map[pid] = comm
             args_map[pid] = parts[2]
-            if "python" not in parts[1].lower():
+            if "python" not in comm and "node" not in comm:
                 continue
-            if "kws.server" in parts[2] and re.search(
-                rf"(^|\s)--port\s+{port}(\s|$)", parts[2]
-            ):
+            matches = re.search(pattern, parts[2]) is not None or (
+                bool(project) and project in parts[2]
+            )
+            if matches and re.search(rf"(^|\s)--port\s+{port}(\s|$)", parts[2]):
                 pids.add(pid)
     for value in candidates:
         if not value.isdigit():
             continue
         pid = int(value)
-        if (
-            "python" in comm_map.get(pid, "").lower()
-            and "kws.server" in args_map.get(pid, "")
-        ):
+        comm = comm_map.get(pid, "")
+        args = args_map.get(pid, "")
+        if "python" not in comm and "node" not in comm:
+            continue
+        if re.search(pattern, args) is not None or (project and project in args):
             pids.add(pid)
     return sorted(pids)
+
+
+def find_kws_processes(port: int) -> list[int]:
+    """Find local KWS service processes for the wake-word sync action."""
+    return find_service_processes(port, r"kws\.server")
 
 
 def _parse_pids(output: str) -> list[int]:

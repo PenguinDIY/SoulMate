@@ -797,6 +797,80 @@ function renderModuleTabs() {
     }
   }
 
+  function renderBulkModuleResults(results, action) {
+    const wrap = $('#bulk-module-result');
+    if (!wrap) return;
+    const title = action === 'start' ? '一键启动结果' : '一键关闭结果';
+    const eyebrow = action === 'start' ? 'BULK START' : 'BULK STOP';
+    const rows = (results || []).map((item) => {
+      const label = ROLE_SHORT[item.role] || item.role;
+      const badge = item.skipped ? '跳过' : (item.ok ? '成功' : '失败');
+      const cls = item.skipped ? 'muted' : (item.ok ? 'ok' : 'err');
+      return `<div class="bulk-result-row"><div class="bulk-result-title"><strong>${esc(label)}</strong><span class="badge ${cls}">${badge}</span></div><span class="bulk-result-message">${esc(item.message || '')}</span></div>`;
+    }).join('');
+    wrap.hidden = false;
+    wrap.innerHTML = `<div class="card-head"><div><span class="eyebrow">${eyebrow}</span><h2>${title}</h2></div><button class="text-btn" type="button" data-dismiss-bulk>收起</button></div><div class="bulk-results">${rows}</div>`;
+  }
+
+  async function runBulkModuleAction(action) {
+    const start = action === 'start';
+    const endpoint = start ? '/api/modules/start-all' : '/api/modules/stop-all';
+    const button = $(start ? '#start-all-modules-btn' : '#stop-all-modules-btn');
+    const other = $(start ? '#stop-all-modules-btn' : '#start-all-modules-btn');
+    const original = button ? button.textContent : '';
+    if (button) { button.disabled = true; button.textContent = start ? '启动中…' : '关闭中…'; }
+    if (other) other.disabled = true;
+    try {
+      const data = await request(endpoint, { method: 'POST' });
+      const results = data.results || [];
+      results.forEach((item) => {
+        if (start) {
+          if (item.launch) state.moduleLaunch[item.role] = item.launch;
+        } else {
+          state.moduleLaunch[item.role] = null;
+        }
+      });
+      renderBulkModuleResults(results, action);
+      const failed = results.filter((item) => !item.ok && !item.skipped).length;
+      const skipped = results.filter((item) => item.skipped).length;
+      if (failed) {
+        toast(`${start ? '一键启动' : '一键关闭'}完成，但有 ${failed} 个模块失败`, 'error');
+      } else {
+        toast(`${start ? '一键启动' : '一键关闭'}完成${skipped ? `（跳过 ${skipped} 个不支持本地的模块）` : ''}`);
+      }
+      refreshStatus();
+      if (state.view === 'modules') {
+        renderModuleTabs();
+        renderModuleForm();
+        loadRemote(state.selectedRole);
+      }
+    } catch (err) {
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+    } finally {
+      if (button) { button.disabled = false; button.textContent = original; }
+      if (other) other.disabled = false;
+    }
+  }
+
+  async function shutdownService() {
+    if (!window.confirm('确定要退出 SoulMate 服务吗？正在进行的语音对话可能会被中断。')) return;
+    const button = $('#shutdown-service-btn');
+    if (!button) return;
+    const original = button.textContent;
+    button.disabled = true;
+    button.textContent = '退出中…';
+    try {
+      await request('/api/shutdown', { method: 'POST' });
+      toast('SoulMate 正在退出，页面连接即将断开');
+      state.loaded = false;
+      button.textContent = '正在退出…';
+    } catch (err) {
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+      button.disabled = false;
+      button.textContent = original;
+    }
+  }
+
 function writeString(view, offset, text) {
     for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i));
   }
@@ -1289,6 +1363,14 @@ function onClick(event) {
     if (event.target.closest('[data-retry-boot]')) { boot(); return; }
     if (event.target.closest('#module-test-btn')) { testModule(); return; }
     if (event.target.closest('#module-start-btn')) { launchModule(); return; }
+    if (event.target.closest('#start-all-modules-btn')) { runBulkModuleAction('start'); return; }
+    if (event.target.closest('#stop-all-modules-btn')) { runBulkModuleAction('stop'); return; }
+    if (event.target.closest('[data-dismiss-bulk]')) {
+      const box = $('#bulk-module-result');
+      if (box) box.hidden = true;
+      return;
+    }
+    if (event.target.closest('#shutdown-service-btn')) { shutdownService(); return; }
     if (event.target.closest('#wake-sync-btn')) { syncWakeWords(); return; }
     const addPhrase = event.target.closest('[data-add-phrase]');
     if (addPhrase) { appendPhraseRow(addPhrase.dataset.addPhrase); return; }

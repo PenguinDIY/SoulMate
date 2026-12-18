@@ -133,6 +133,33 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     async def adapters():
         return {"roles": role_metadata()}
 
+    @app.post("/api/modules/start-all")
+    async def start_all_modules():
+        results = await manager.start_all_local_modules()
+        return {
+            "results": results,
+            "ok": all(item["ok"] for item in results if not item.get("skipped")),
+        }
+
+    @app.post("/api/modules/stop-all")
+    async def stop_all_modules():
+        results = await manager.stop_all_local_modules()
+        return {
+            "results": results,
+            "ok": all(item["ok"] for item in results if not item.get("skipped")),
+        }
+
+    @app.post("/api/shutdown")
+    async def shutdown_service():
+        request_shutdown = getattr(app.state, "request_shutdown", None)
+        if not callable(request_shutdown):
+            raise HTTPException(
+                status_code=400,
+                detail="当前启动方式不支持从面板退出服务（请用 python -m soulmate 启动）。",
+            )
+        asyncio.get_running_loop().call_later(0.3, request_shutdown)
+        return {"ok": True, "message": "SoulMate 正在退出"}
+
     @app.post("/api/modules/{role}/test")
     async def test_module(role: str):
         get_adapter(role)

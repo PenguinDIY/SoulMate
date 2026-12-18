@@ -46,7 +46,9 @@ def main() -> None:
     if args.open:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     config = uvicorn.Config(app, host=args.host, port=args.port, log_level="info")
-    SoulMateServer(config).run()
+    server = SoulMateServer(config)
+    app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
+    server.run()
 
 
 if __name__ == "__main__":

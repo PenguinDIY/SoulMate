@@ -70,14 +70,18 @@ sequenceDiagram
 
 ## 本地模块启动
 
-模块配置除适配器 `kind`、`base_url`、`options` 外还有一个 `launch` 对象：`project_path`、`host`、`port`、`runtime_path`。`launcher.LAUNCH_SPECS` 为 `wake/kws`、`asr/asr`、`llm/animus`、`tts/cosyvoice` 四种本地 kind 声明项目标记文件、启动模式和路径提示；`build_launch_command()` 校验项目目录、标记文件、绑定地址和运行时，并生成具体命令：
+模块配置除适配器 `kind`、`base_url`、`options` 外还有一个 `launch` 对象：`project_path`、`host`、`port`、`runtime_path`。`launcher.LAUNCH_SPECS` 为 `wake/kws`、`asr/asr`、`llm/animus`、`tts/cosyvoice` 四种本地 kind 声明项目标记文件、启动模式、路径提示和 `process_pattern`（分别匹配 `kws.server`、`app.server`、`src/server.js`、`webui.py`）；`build_launch_command()` 校验项目目录、标记文件、绑定地址和运行时，并生成具体命令：
 
 - KWS：PowerShell `scripts/start-kws.ps1 -HostAddress <host> -Port <port> -NoBrowser`；
 - ASR：PowerShell `scripts/start-asr.ps1 -HostAddress <host> -Port <port>`；
 - Animus：执行 `<runtime_path>/node src/server.js`，并用环境变量 `ANIMUS_HOST` / `ANIMUS_PORT` 设置绑定地址；`runtime_path` 留空时从 `PATH` 和常见安装目录查找 `node`；
 - CosyVoice：PowerShell `local/start-webui.ps1 -Port <port>`。上游脚本固定监听 `0.0.0.0`，`host` 只用于生成访问地址。
 
-`POST /api/modules/{role}/launch` 调用 `PipelineManager.launch_local_module()`，再交给 `launcher.launch_module()`。模块进程以脱离 SoulMate 生命周期的独立方式启动（Windows 使用 `CREATE_NO_WINDOW + CREATE_NEW_PROCESS_GROUP`，并在允许时尝试 `CREATE_BREAKAWAY_FROM_JOB` 脱离调用方的 job；POSIX 使用 `start_new_session`），stdout/stderr 直接重定向到 `data/logs/<role>.log`，不使用管道；SoulMate 只短暂持有 `Popen` 句柄并启动 daemon 线程回收退出状态，不保存停止/重启管理状态，也不会在 SoulMate 退出或配置热切换时主动终止它们。接口短暂等待后返回 `state`（`running`/`exited`）、PID、退出码、日志路径和日志尾部。`openai_*` 和 `manual` kind 不可本地启动。
+`POST /api/modules/{role}/launch` 调用 `PipelineManager.launch_local_module()`，再交给 `launcher.launch_module()`。模块进程以脱离 SoulMate 生命周期的独立方式启动（Windows 使用 `CREATE_NO_WINDOW + CREATE_NEW_PROCESS_GROUP`，并在允许时尝试 `CREATE_BREAKAWAY_FROM_JOB` 脱离调用方的 job；POSIX 使用 `start_new_session`），stdout/stderr 直接重定向到 `data/logs/<role>.log`，不使用管道；SoulMate 只短暂持有 `Popen` 句柄并启动 daemon 线程回收退出状态，不会在 SoulMate 退出或配置热切换时主动终止它们。接口短暂等待后返回 `state`（`running`/`exited`）、PID、退出码、日志路径和日志尾部。`openai_*` 和 `manual` kind 不可本地启动。
+
+`POST /api/modules/start-all` 与 `stop-all` 分别调用 `PipelineManager.start_all_local_modules()` / `stop_all_local_modules()`，按 `ROLE_ORDER` 逐个处理并返回每项 `{role, ok, skipped, message}`（启动成功项还带 `launch`）。关闭时 `stop_local_module()` 要求配置为本机地址，调用 `launcher.find_service_processes(port, spec.process_pattern, project_path)`：只匹配 Python/Node 进程，且必须监听该端口或命令行同时匹配模块特征/项目路径和 `--port`，用于清理重复或残留实例；随后 `stop_local_processes()` 结束进程并返回 PID。不支持本地启动的 kind 会跳过，端口不匹配时不会结束其它服务。启动和关闭仍不保存进程状态，也不会在退出时自动关闭模块。
+
+`POST /api/shutdown` 读取 `app.state.request_shutdown` 回调（由 `__main__.py` 注入 `setattr(server, "should_exit", True)`），延迟约 0.3 秒触发 Uvicorn 退出；退出时 `SoulMateServer.shutdown()` 在关闭连接前播放退出条件语句。没有该回调的宿主机（例如测试客户端或未接入的其它 ASGI 宿主）返回 400。
 
 ## 配置：校验、脱敏与热切换
 
@@ -198,4 +202,4 @@ class PiperTTSAdapter(BaseAdapter):
 
 ## 已知边界
 
-运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘；本地项目启动只负责拉起独立进程，不提供停止/重启或进程状态跟踪，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。条件播报只保存在进程内存中；主路径依赖运行 SoulMate 的主机有可用音频输出，缺失时回退到页面轮询与浏览器自动播放权限；唤醒词同步依赖本地 KWS 项目文件和 PowerShell 生成脚本，不管理 KWS 的其它关键词格式（增强分数、单关键词阈值）。完整重启 KWS 服务会按端口和 `kws.server` 命令行匹配进程，非本机地址或无法确认进程时只写文件并给出提示，不会贸然结束其它服务。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。
+运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘；本地项目可单模块或一键拉起，也可按配置端口和命令行特征关闭进程，但没有常驻监控、自动重启或跨主机进程管理，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。条件播报只保存在进程内存中；主路径依赖运行 SoulMate 的主机有可用音频输出，缺失时回退到页面轮询与浏览器自动播放权限；唤醒词同步依赖本地 KWS 项目文件和 PowerShell 生成脚本，不管理 KWS 的其它关键词格式（增强分数、单关键词阈值）。完整重启 KWS 服务会按端口和 `kws.server` 命令行匹配进程，非本机地址或无法确认进程时只写文件并给出提示，不会贸然结束其它服务。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。

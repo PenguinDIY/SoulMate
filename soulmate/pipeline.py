@@ -22,6 +22,7 @@ from .playback import play_wav_file
 from .launcher import (
     LaunchError,
     find_kws_processes,
+    find_service_processes,
     launch_module,
     launch_spec,
     stop_local_processes,
@@ -383,6 +384,113 @@ class PipelineManager:
         if spec is None:
             raise LaunchError("This module kind does not support local launching")
         return launch_module(role, module, self.data_dir / "logs")
+
+    def stop_local_module(self, role: str) -> dict[str, Any]:
+        """Stop the local process(es) serving one module's configured port."""
+        module = copy.deepcopy(self._config["modules"][role])
+        kind = str(module.get("kind") or "")
+        spec = launch_spec(role, kind)
+        if spec is None:
+            raise LaunchError("This module kind does not support local launching")
+        launch = module.get("launch") or {}
+        host = str(launch.get("host") or "127.0.0.1").strip()
+        if host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
+            raise LaunchError("This module is configured on a non-local host")
+        port = int(launch.get("port") or 0)
+        if port < 1 or port > 65535:
+            raise LaunchError("Module launch port is not configured correctly")
+        pids = find_service_processes(
+            port, spec.process_pattern, str(launch.get("project_path") or "")
+        )
+        if not pids:
+            return {
+                "role": role,
+                "ok": True,
+                "state": "not_running",
+                "pids": [],
+                "message": f"没有发现监听 {port} 的本地模块进程",
+            }
+        remaining = stop_local_processes(pids)
+        if remaining:
+            return {
+                "role": role,
+                "ok": False,
+                "state": "failed",
+                "pids": pids,
+                "remaining": remaining,
+                "message": "无法结束进程: " + ", ".join(map(str, remaining)),
+            }
+        return {
+            "role": role,
+            "ok": True,
+            "state": "stopped",
+            "pids": pids,
+            "message": f"已关闭监听 {port} 的进程: " + ", ".join(map(str, pids)),
+        }
+
+    async def start_all_local_modules(self) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for role in ROLE_ORDER:
+            module = self._config["modules"][role]
+            spec = launch_spec(role, str(module.get("kind") or ""))
+            if spec is None:
+                results.append(
+                    {
+                        "role": role,
+                        "ok": False,
+                        "skipped": True,
+                        "message": "当前适配器不支持本地启动",
+                    }
+                )
+                continue
+            try:
+                launched = await asyncio.to_thread(self.launch_local_module, role)
+            except LaunchError as exc:
+                results.append(
+                    {"role": role, "ok": False, "skipped": False, "message": str(exc)}
+                )
+                continue
+            running = launched.get("state") == "running"
+            message = (
+                f"已启动 PID {launched.get('pid')}"
+                if running
+                else f"进程启动后立即退出（退出码 {launched.get('exit_code')}）"
+            )
+            results.append(
+                {
+                    "role": role,
+                    "ok": running,
+                    "skipped": False,
+                    "message": message,
+                    "launch": launched,
+                }
+            )
+        return results
+
+    async def stop_all_local_modules(self) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for role in ROLE_ORDER:
+            module = self._config["modules"][role]
+            spec = launch_spec(role, str(module.get("kind") or ""))
+            if spec is None:
+                results.append(
+                    {
+                        "role": role,
+                        "ok": False,
+                        "skipped": True,
+                        "message": "当前适配器不支持本地启动",
+                    }
+                )
+                continue
+            try:
+                result = await asyncio.to_thread(self.stop_local_module, role)
+            except (LaunchError, ValueError) as exc:
+                results.append(
+                    {"role": role, "ok": False, "skipped": False, "message": str(exc)}
+                )
+                continue
+            results.append(result)
+        return results
 
     def _restart_local_kws_service(self, module: dict[str, Any]) -> dict[str, Any]:
         """Fully restart the KWS service process so keywords are reloaded.

@@ -934,6 +934,91 @@ def test_config_hot_switch_through_api(tmp_path):
 # ---------- local project launching ----------
 
 
+def test_stop_local_module_discovers_and_stops_the_configured_port(tmp_path, monkeypatch):
+    store = make_store(tmp_path, wake_kind="kws", wake_enabled=False)
+    app = make_app(store)
+    manager = app.state.manager
+    found = []
+    stopped = []
+
+    def fake_find(port, pattern, project_path=""):
+        found.append((port, pattern, project_path))
+        return [123] if len(found) == 1 else []
+
+    def fake_stop(pids):
+        stopped.extend(pids)
+        return []
+
+    monkeypatch.setattr(pipeline_module, "find_service_processes", fake_find)
+    monkeypatch.setattr(pipeline_module, "stop_local_processes", fake_stop)
+    result = manager.stop_local_module("wake")
+    assert result["ok"] is True
+    assert result["state"] == "stopped"
+    assert result["pids"] == [123]
+    assert stopped == [123]
+    assert found[0][0] == 50020
+    assert "kws" in found[0][1]
+
+    missing = manager.stop_local_module("wake")
+    assert missing["ok"] is True and missing["state"] == "not_running"
+
+
+def test_bulk_module_start_and_stop_endpoints(tmp_path, monkeypatch):
+    store = make_store(tmp_path, wake_kind="kws", wake_enabled=False)
+    app = make_app(store)
+    manager = app.state.manager
+    started = []
+    stopped = []
+    monkeypatch.setattr(
+        manager,
+        "launch_local_module",
+        lambda role: started.append(role)
+        or {"role": role, "state": "running", "pid": 100 + len(started)},
+    )
+    monkeypatch.setattr(
+        manager,
+        "stop_local_module",
+        lambda role: stopped.append(role)
+        or {
+            "role": role,
+            "ok": True,
+            "state": "stopped",
+            "pids": [200 + len(stopped)],
+            "message": "stopped",
+        },
+    )
+    with TestClient(app) as client:
+        started_response = client.post("/api/modules/start-all")
+        assert started_response.status_code == 200, started_response.text
+        data = started_response.json()
+        assert data["ok"] is True
+        assert [item["role"] for item in data["results"]] == list(ROLES)
+        assert started == list(ROLES)
+
+        stopped_response = client.post("/api/modules/stop-all")
+        assert stopped_response.status_code == 200, stopped_response.text
+        data = stopped_response.json()
+        assert data["ok"] is True
+        assert stopped == list(ROLES)
+
+
+def test_shutdown_endpoint_uses_the_host_callback(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    app = make_app(store)
+    calls = []
+    with TestClient(app) as client:
+        response = client.post("/api/shutdown")
+        assert response.status_code == 400
+        app.state.request_shutdown = lambda: calls.append("shutdown")
+        response = client.post("/api/shutdown")
+        assert response.status_code == 200, response.text
+        assert response.json()["ok"] is True
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not calls:
+            time.sleep(0.02)
+        assert calls == ["shutdown"]
+
+
 def test_launch_config_defaults_migration_and_validation(tmp_path):
     raw = default_config()
     for module in raw["modules"].values():
