@@ -12,7 +12,7 @@ SoulMate 是四个独立服务之间的**编排层**：KWS、ASR、Animus、Cosy
 | Animus | `http://127.0.0.1:7788` | 流式对话、Provider/模型、人格、会话与长期记忆 |
 | CosyVoice | `http://127.0.0.1:50000` | 已保存音色的 WAV 合成，音色列表 `/api/voices` |
 
-SoulMate 进程内主要有五块：`app.py`（FastAPI 与鉴权）、`SettingsStore`（配置）、`PipelineManager`（适配器、运行、监听、条件播报与存储）、`launcher.py`（本地模块启动命令与独立进程拉起）和 `keywords.py`（把唤醒词词表同步成 KWS 关键词文件）。HTTP 请求处理与后台运行共用同一个事件循环。所有下游调用由 `httpx.AsyncClient` 发出，适配器显式设置 `trust_env=False`，本地服务流量不经过系统代理。
+SoulMate 进程内主要有六块：`app.py`（FastAPI 与鉴权）、`SettingsStore`（配置）、`PipelineManager`（适配器、运行、监听、条件播报与存储）、`launcher.py`（本地模块启动命令与独立进程拉起）、`keywords.py`（把唤醒词词表同步成 KWS 关键词文件）和 `playback.py`（系统级 WAV 播放）。HTTP 请求处理与后台运行共用同一个事件循环。所有下游调用由 `httpx.AsyncClient` 发出，适配器显式设置 `trust_env=False`，本地服务流量不经过系统代理。
 
 ## 请求生命周期
 
@@ -83,7 +83,7 @@ sequenceDiagram
 
 - **加载与规范化**：`SettingsStore` 首次启动写入默认配置；已有文件经 `normalize_config()` 校验，加载时四个 role 之外的模块键会被忽略，`PUT` 更新时未知角色键则被拒绝；未知选项键被忽略，缺失字段使用默认值或当前值。每个 kind 的选项类型由 `OptionField` 声明并逐一校验：`text`/`textarea`、`boolean`（接受 true/false 等字符串）、`number`（范围与整数转换）、`select`、`list`（逗号/换行或数组）。非 `manual` 的 base URL 必须为 http/https；管线参数范围在 `DEFAULT_PIPELINE` 中固定（`retain_runs` 1–1000、`max_audio_mb` 1–200、`max_text_chars` 100–20000）。
 - **唤醒词词表**：`wake_words` 是配置顶层列表（最多 50 个、每个不超过 64 字符；不能含 `@`/`#`/`:` 或换行），默认 `["你好小智"]`；旧的 `modules.wake.options.wake_words` 在加载或更新时迁移到顶层。`strip_wake_prefix()` 使用这份词表，而不是适配器选项。`app.py` 的 `/api/wake-words/sync` 调用 `keywords.sync_kws_keywords()`：校验本地 KWS 项目的 `scripts/build-keywords.ps1` 与 `config/`，把词表写成 `config/keywords_raw.txt` 的 `词语 @标签` 行，以子进程运行 `build-keywords.ps1` 生成 `config/keywords.txt`；任一步失败都会把两个文件恢复为原内容。生成成功后 `PipelineManager._restart_local_kws_service()` 用 `launcher.find_kws_processes(port)` 找出属于该端口/命令行的 `kws.server` 进程（含可能残留的重复进程），用 `stop_local_processes()` 结束它们，再通过项目启动脚本重新拉起 KWS，并用 `/health` 等待就绪。**不能只调用 KWS 的 `/api/kernel/restart`**：它复用已缓存的 `WakeWordDetector`，不会重读 `keywords.txt`。服务未运行、重启后立即退出或 30 秒内未就绪时，文件仍保持更新，响应会带 `warning`。
-- **条件语句**：`event_phrases` 是配置顶层列表（最多 100 条；每条含 `event`、`module`、`text`、`enabled`）。`announcements.py` 中的 `EVENT_DEFS` 定义固定条件集合和哪些条件可按 `module` 细化；`event` 必须在集合内，`module` 只能用于 `module_launch`/`module_failed` 且为空或四个角色之一，`text` 非空且不超过 500 字符。`PUT /api/config` 对提交的整张表校验并替换；`GET /api/config` 另外返回 `event_options` 供面板渲染选项。
+- **条件语句**：`event_phrases` 是配置顶层列表（最多 100 条；每条含 `event`、`text`、`enabled`）。`announcements.py` 中的 `EVENT_DEFS` 目前只定义 `service_start`、`service_stop` 两个固定条件；`event` 必须在集合内，`text` 非空且不超过 500 字符。`PUT /api/config` 对提交的整张表严格校验并替换；加载旧配置时，已移除条件的条目会被静默丢弃，避免旧数据触发配置损坏备份；`GET /api/config` 另外返回 `event_options` 供面板按条件分组渲染，每组内部自行新增/删除语句。
 - **模块更新**：`_apply_module()` 在 kind 变化时按新 kind 重建默认选项并保留旧 `api_key`，在 kind 不变时以当前选项为底覆盖提交值；`api_key` 留空表示不变，`clear_api_key: true` 才清空。地址去掉尾斜杠。
 - **本地启动配置**：`_apply_module()` 同样合并校验 `launch`；没有 `launch` 的旧配置在加载时从 `base_url` 推导 `host`/`port` 并补全。`project_path` / `runtime_path` 只做字符串规范化，实际存在性和可启动性在启动时校验；`host` 必须是 IP 或主机名，`port` 为 1–65535。修改 `launch` 不会停止已启动的模块进程。
 - **写入**：配置先写 `config.json.tmp` 再原子替换，并尝试 `chmod 600`；解析失败时把旧文件改名为 `config.broken-<时间戳>.json`，再用默认配置继续启动。
@@ -129,9 +129,11 @@ sequenceDiagram
 
 ## 条件播报（固定操作事件）
 
-`PipelineManager.emit_event(event, module="")` 在固定的操作点调用：`app.py` 的 lifespan 在启动完成时发出 `service_start`；关闭由 `__main__.py` 的 `SoulMateServer.shutdown()` 在 Uvicorn 关闭客户端连接**之前**调用 `announce_service_stop()` 发出 `service_stop`（lifespan 结束时再做一次幂等兜底，供不经该服务器类的其他宿主使用）；本地模块启动接口根据结果发出 `module_launch`/`module_failed`（带 `role`）；远端动作接口按动作发出 `kws_restart`/`kws_enable`/`kws_disable`/`persona_switch`/`model_default`/`session_reset`；监听器从正常状态进入错误时发出 `watcher_error`。有匹配且启用的配置条目时，随机选一条生成内存中的 announcement 记录。
+`PipelineManager.trigger_event(event)` 只在两个固定操作点调用：`app.py` 的 lifespan 在启动完成时发出 `service_start`；退出由 `__main__.py` 的 `SoulMateServer.shutdown()` 在 Uvicorn 关闭客户端连接**之前**调用 `announce_service_stop()` 发出 `service_stop`（lifespan 结束时再做一次幂等兜底，供不经该服务器类的其他宿主使用）。有匹配且启用的配置条目时，随机选一条生成内存中的 announcement 记录。
 
-announcement 的音频不预先合成：浏览器每秒轮询 `GET /api/announcements`，接口在 `_announcement_lock` 下对未交付记录惰性调用当前 TTS 适配器（超时 15 秒）并把 WAV 写到 `data/audio/announce-<id>.wav`。合成失败会记录 `next_attempt_at` 并以递增间隔重试（最长等待 120 秒/10 次），成功后接口返回 `audio_url` 与文本，并把记录标记为已交付；`GET /api/announcements/{id}/audio` 返回音频，`POST /api/announcements/{id}/ack` 由页面在取到音频并尝试播放后确认。启动事件保留到页面首次轮询；关闭事件在关闭连接前发出，并通过 `wait_for_announcement_acks()` 最多等待 6 秒再继续 Uvicorn 关闭流程，因此页面关闭或浏览器拦截自动播放时不会补播。`POST /api/announcements/preview` 直接用当前 TTS 合成试听，不进入队列。所有 announcement 只存在内存，最多保留 100 条，服务启动时清理遗留的 `announce-*.wav`。
+播报默认走**系统级播放**：`trigger_event()` 为启动事件创建一个后台任务，`announce_service_stop()` 则同步等待，二者都通过 `_play_announcement_locally()` 在 `_announcement_lock` 下调用当前 TTS 适配器（超时 15 秒）合成并把 WAV 写到 `data/audio/announce-<id>.wav`，再通过 `playback.play_wav_file()` 在运行 SoulMate 的主机上播放（Windows 用 `winsound`，其它平台用 `aplay`/`paplay`/`afplay`/`ffplay`）。退出播报会等待本机播放结束，再继续关闭流程。启动播报不需要页面在线，也不受浏览器自动播放策略影响。
+
+如果 TTS 合成失败或本机播放失败，记录会从 `output=local` 回退为 `output=browser`、标记为未交付，之后由浏览器每秒轮询 `GET /api/announcements` 领取；接口对未交付记录惰性合成（失败按递增间隔重试，最长 120 秒/10 次），成功后返回 `audio_url` 与文本；`GET /api/announcements/{id}/audio` 返回音频，`POST /api/announcements/{id}/ack` 由页面取到音频并尝试播放后确认，退出流程在浏览器回退时会再等待最多 6 秒确认。`POST /api/announcements/preview` 直接用当前 TTS 合成试听并在页面播放，不进入队列。所有 announcement 只存在内存，最多保留 100 条，服务启动时清理遗留的 `announce-*.wav`。
 
 ## 串行管线、阶段与持久化
 
@@ -196,4 +198,4 @@ class PiperTTSAdapter(BaseAdapter):
 
 ## 已知边界
 
-运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘；本地项目启动只负责拉起独立进程，不提供停止/重启或进程状态跟踪，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。条件播报只保存在进程内存中，依赖页面轮询与浏览器自动播放权限；唤醒词同步依赖本地 KWS 项目文件和 PowerShell 生成脚本，不管理 KWS 的其它关键词格式（增强分数、单关键词阈值）。完整重启 KWS 服务会按端口和 `kws.server` 命令行匹配进程，非本机地址或无法确认进程时只写文件并给出提示，不会贸然结束其它服务。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。
+运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘；本地项目启动只负责拉起独立进程，不提供停止/重启或进程状态跟踪，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。条件播报只保存在进程内存中；主路径依赖运行 SoulMate 的主机有可用音频输出，缺失时回退到页面轮询与浏览器自动播放权限；唤醒词同步依赖本地 KWS 项目文件和 PowerShell 生成脚本，不管理 KWS 的其它关键词格式（增强分数、单关键词阈值）。完整重启 KWS 服务会按端口和 `kws.server` 命令行匹配进程，非本机地址或无法确认进程时只写文件并给出提示，不会贸然结束其它服务。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。

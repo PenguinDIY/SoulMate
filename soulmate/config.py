@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .adapters import ROLE_ORDER, adapter_class, default_module, default_options
-from .announcements import EVENT_KEYS, MODULE_SCOPED_EVENTS
+from .announcements import EVENT_KEYS
 from .launcher import default_launch, normalize_launch
 
 logger = logging.getLogger("soulmate.config")
@@ -86,7 +86,7 @@ def _normalize_wake_words(value: Any) -> list[str]:
     return words
 
 
-def _normalize_event_phrases(raw: Any) -> list[dict[str, Any]]:
+def _normalize_event_phrases(raw: Any, *, strict: bool = True) -> list[dict[str, Any]]:
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -99,7 +99,9 @@ def _normalize_event_phrases(raw: Any) -> list[dict[str, Any]]:
             raise ValueError(f"event_phrases[{index}] must be an object")
         event = str(item.get("event") or "").strip()
         if event not in EVENT_KEYS:
-            raise ValueError(f"event_phrases[{index}].event is not a supported event")
+            if strict:
+                raise ValueError(f"event_phrases[{index}].event is not a supported event")
+            continue
         text = str(item.get("text") or "").strip()
         if not text:
             raise ValueError(f"event_phrases[{index}].text is required")
@@ -108,16 +110,7 @@ def _normalize_event_phrases(raw: Any) -> list[dict[str, Any]]:
                 f"event_phrases[{index}].text must be <= {_ANNOUNCEMENT_TEXT_LIMIT} characters"
             )
         enabled = _as_bool(item.get("enabled", True), f"event_phrases[{index}].enabled")
-        module = str(item.get("module") or "").strip()
-        if module and event not in MODULE_SCOPED_EVENTS:
-            raise ValueError(
-                f"event_phrases[{index}].module is only valid for module events"
-            )
-        if module and module not in ROLE_ORDER:
-            raise ValueError(f"event_phrases[{index}].module is not a valid module")
-        phrases.append(
-            {"event": event, "module": module, "text": text, "enabled": enabled}
-        )
+        phrases.append({"event": event, "text": text, "enabled": enabled})
     return phrases
 
 
@@ -299,7 +292,9 @@ def normalize_config(raw: Any) -> dict[str, Any]:
         config["modules"][role] = _apply_module(role, config["modules"][role], incoming)
     config["pipeline"] = _normalize_pipeline(raw.get("pipeline"), config["pipeline"])
     if "event_phrases" in raw:
-        config["event_phrases"] = _normalize_event_phrases(raw.get("event_phrases"))
+        config["event_phrases"] = _normalize_event_phrases(
+            raw.get("event_phrases"), strict=False
+        )
     return config
 
 

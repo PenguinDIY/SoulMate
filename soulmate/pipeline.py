@@ -15,10 +15,10 @@ from uuid import uuid4
 
 from .adapters import ROLE_ORDER, create_adapter
 from .adapters.base import BaseAdapter, _short
-from .announcements import MODULE_SCOPED_EVENTS
 from .audio import audio_extension, clean_for_speech, strip_wake_prefix, wav_duration
 from .config import SettingsStore
 from .keywords import sync_kws_keywords
+from .playback import play_wav_file
 from .launcher import (
     LaunchError,
     find_kws_processes,
@@ -325,12 +325,9 @@ class PipelineManager:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                was_error = self._watcher_state.get("state") == "error"
                 self._watcher_state["state"] = "error"
                 self._watcher_state["last_error"] = _error_text(exc)
                 self._watcher_state["last_poll_at"] = _now()
-                if not was_error:
-                    self.emit_event("watcher_error")
                 logger.warning("KWS watcher error: %s", exc)
                 await asyncio.sleep(2.0 if cursor is None else 1.0)
 
@@ -487,21 +484,14 @@ class PipelineManager:
                     "KWS service was restarted, but it did not become ready within 30 seconds; "
                     "check the KWS log and /api/state."
                 )
-            self.emit_event("kws_restart")
         return {**result, **restart}
 
-    def emit_event(self, event: str, module: str = "") -> dict[str, Any] | None:
+    def _create_announcement(self, event: str) -> dict[str, Any] | None:
         """Queue one random configured phrase for a fixed operation event."""
         rules = [
             rule
             for rule in (self._config.get("event_phrases") or [])
-            if rule.get("enabled")
-            and rule.get("event") == event
-            and (
-                event not in MODULE_SCOPED_EVENTS
-                or not rule.get("module")
-                or rule.get("module") == module
-            )
+            if rule.get("enabled") and rule.get("event") == event
         ]
         if not rules:
             return None
@@ -509,7 +499,6 @@ class PipelineManager:
         record = {
             "id": self._announcement_next_id,
             "event": event,
-            "module": module if event in MODULE_SCOPED_EVENTS else "",
             "text": str(chosen.get("text") or ""),
             "created_at": _now(),
             "status": "pending",
@@ -518,14 +507,62 @@ class PipelineManager:
             "expires_at": time.monotonic() + _ANNOUNCEMENT_RETRY_WINDOW,
             "audio_file": None,
             "audio_url": None,
-            "delivered": False,
+            "output": "local",
+            "delivered": True,
             "acked": False,
             "error": None,
         }
         self._announcement_next_id += 1
         self._announcements.append(record)
         self._trim_announcements()
+        return record
+
+    def emit_event(self, event: str) -> dict[str, Any] | None:
+        """Create a phrase record without starting playback (used by tests/tools)."""
+        record = self._create_announcement(event)
+        return self._public_announcement(record) if record is not None else None
+
+    def trigger_event(self, event: str) -> dict[str, Any] | None:
+        """Create a phrase record and play it on the local system speaker."""
+        record = self._create_announcement(event)
+        if record is None:
+            return None
+        task = asyncio.create_task(
+            self._play_announcement_locally(record),
+            name=f"announce-{record['id']}",
+        )
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
         return self._public_announcement(record)
+
+    async def _play_announcement_locally(
+        self, record: dict[str, Any], retry_window: float = 20.0
+    ) -> bool:
+        deadline = time.monotonic() + max(0.0, retry_window)
+        while True:
+            async with self._announcement_lock:
+                await self._prepare_announcement(record)
+            if record.get("audio_file") or record.get("status") == "failed":
+                break
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.5)
+        if not record.get("audio_file"):
+            record["output"] = "browser"
+            record["delivered"] = False
+            return False
+        path = self._audio_path(str(record["audio_file"]))
+        try:
+            await asyncio.to_thread(play_wav_file, path, wait=True)
+        except Exception as exc:  # noqa: BLE001
+            record["output"] = "browser"
+            record["delivered"] = False
+            record["error"] = "本机系统播放失败，已回退到浏览器：" + _error_text(exc)
+            logger.warning("Local system announcement playback failed: %s", exc)
+            return False
+        record["status"] = "played"
+        record["error"] = None
+        return True
 
     @staticmethod
     def _public_announcement(record: dict[str, Any]) -> dict[str, Any]:
@@ -534,7 +571,6 @@ class PipelineManager:
             for key in (
                 "id",
                 "event",
-                "module",
                 "text",
                 "created_at",
                 "audio_url",
@@ -658,12 +694,15 @@ class PipelineManager:
         return False
 
     async def announce_service_stop(self, timeout: float = 6.0) -> None:
-        """Emit the stop phrase once, while the page can still poll and fetch audio."""
+        """Emit the stop phrase and play it locally before connections close."""
         if self._service_stop_emitted:
             return
         self._service_stop_emitted = True
-        record = self.emit_event("service_stop")
-        if record is not None:
+        record = self._create_announcement("service_stop")
+        if record is None:
+            return
+        played = await self._play_announcement_locally(record, retry_window=5.0)
+        if not played and record.get("output") == "browser":
             await self.wait_for_announcement_acks([int(record["id"])], timeout=timeout)
 
     def announcement_audio_path(self, announcement_id: int) -> Path | None:

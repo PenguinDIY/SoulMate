@@ -330,37 +330,33 @@ def test_event_phrase_config_validation(tmp_path):
     with pytest.raises(ValueError):
         store.update({"event_phrases": [{"event": "unknown", "text": "x"}]})
     with pytest.raises(ValueError):
+        store.update({"event_phrases": [{"event": "module_launch", "text": "x"}]})
+    with pytest.raises(ValueError):
         store.update({"event_phrases": [{"event": "service_start", "text": "  "}]})
-    with pytest.raises(ValueError):
-        store.update(
-            {"event_phrases": [{"event": "service_start", "module": "wake", "text": "x"}]}
-        )
-    with pytest.raises(ValueError):
-        store.update(
-            {"event_phrases": [{"event": "module_launch", "module": "bogus", "text": "x"}]}
-        )
     assert store.config == before
 
     updated = store.update(
         {
             "event_phrases": [
                 {"event": "service_start", "text": " 你好 ", "enabled": False},
-                {
-                    "event": "module_launch",
-                    "module": "wake",
-                    "text": "唤醒模块已启动",
-                },
+                {"event": "service_stop", "text": "下次见"},
             ]
         }
     )
     assert updated["event_phrases"] == [
-        {"event": "service_start", "module": "", "text": "你好", "enabled": False},
-        {
-            "event": "module_launch",
-            "module": "wake",
-            "text": "唤醒模块已启动",
-            "enabled": True,
-        },
+        {"event": "service_start", "text": "你好", "enabled": False},
+        {"event": "service_stop", "text": "下次见", "enabled": True},
+    ]
+
+    # Older configs may contain events that were removed; they are dropped on load.
+    legacy = default_config()
+    legacy["event_phrases"] = [
+        {"event": "module_launch", "module": "wake", "text": "x"},
+        {"event": "service_start", "text": "你好"},
+    ]
+    migrated = normalize_config(legacy)
+    assert migrated["event_phrases"] == [
+        {"event": "service_start", "text": "你好", "enabled": True}
     ]
 
 
@@ -593,8 +589,9 @@ def test_metadata_health_and_remote_endpoints(tmp_path):
         assert config["auth_required"] is False
         assert "api_key" not in config["config"]["modules"]["asr"]
         assert config["config"]["wake_words"] == ["你好小智"]
-        assert {"service_start", "service_stop", "module_launch"} <= {
-            item["key"] for item in config["event_options"]
+        assert {item["key"] for item in config["event_options"]} == {
+            "service_start",
+            "service_stop",
         }
 
         status = client.get("/api/status").json()
@@ -695,29 +692,69 @@ def test_custom_wake_word_lexicon_is_used_for_stripping(tmp_path):
         assert run["transcript"] == "今天天气真好。"
 
 
-def test_event_announcements_synthesize_play_and_ack(tmp_path):
+def test_event_announcements_play_on_the_local_system(tmp_path, monkeypatch):
     store = make_store(tmp_path)
     store.update(
         {
             "event_phrases": [
                 {"event": "service_start", "text": "欢迎回来"},
-                {
-                    "event": "module_launch",
-                    "module": "wake",
-                    "text": "唤醒模块已启动",
-                },
-                {
-                    "event": "module_launch",
-                    "module": "asr",
-                    "text": "识别模块已启动",
-                },
+                {"event": "service_start", "text": "停用的欢迎语", "enabled": False},
             ]
         }
     )
     tts = FakeTTS()
+    played = []
+    monkeypatch.setattr(
+        pipeline_module,
+        "play_wav_file",
+        lambda path, wait=True: played.append((Path(path), wait)),
+    )
     app = make_app(store, {"tts": tts})
     with TestClient(app) as client:
-        events = client.get("/api/announcements").json()["events"]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not played:
+            time.sleep(0.02)
+        assert played, "startup phrase was not played locally"
+        path, wait = played[0]
+        assert wait is True
+        assert path.name.startswith("announce-") and path.is_file()
+        assert tts.texts == ["欢迎回来"]
+        assert client.get("/api/announcements").json()["events"] == []
+
+        preview = client.post("/api/announcements/preview", json={"text": "试听一句"})
+        assert preview.status_code == 200
+        assert preview.content.startswith(b"RIFF")
+        assert tts.texts == ["欢迎回来", "试听一句"]
+        assert client.get("/api/announcements/999/audio").status_code == 404
+        assert client.post("/api/announcements/999/ack").status_code == 404
+
+
+def test_announcements_fall_back_to_browser_when_local_playback_fails(
+    tmp_path, monkeypatch
+):
+    store = make_store(tmp_path)
+    store.update(
+        {
+            "event_phrases": [
+                {"event": "service_start", "text": "欢迎回来"},
+            ]
+        }
+    )
+    tts = FakeTTS()
+    monkeypatch.setattr(
+        pipeline_module,
+        "play_wav_file",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("no audio device")),
+    )
+    app = make_app(store, {"tts": tts})
+    with TestClient(app) as client:
+        deadline = time.monotonic() + 5.0
+        events = []
+        while time.monotonic() < deadline:
+            events = client.get("/api/announcements").json()["events"]
+            if events:
+                break
+            time.sleep(0.02)
         assert len(events) == 1
         started = events[0]
         assert started["event"] == "service_start"
@@ -726,20 +763,7 @@ def test_event_announcements_synthesize_play_and_ack(tmp_path):
         audio = client.get(started["audio_url"])
         assert audio.status_code == 200 and audio.content.startswith(b"RIFF")
         assert client.post(f"/api/announcements/{started['id']}/ack").status_code == 200
-        assert client.get("/api/announcements").json()["events"] == []
-
-        assert app.state.manager.emit_event("module_launch", "wake") is not None
-        events = client.get("/api/announcements").json()["events"]
-        assert len(events) == 1
-        assert events[0]["module"] == "wake"
-        assert events[0]["text"] == "唤醒模块已启动"
-
-        preview = client.post("/api/announcements/preview", json={"text": "试听一句"})
-        assert preview.status_code == 200
-        assert preview.content.startswith(b"RIFF")
-        assert tts.texts == ["欢迎回来", "唤醒模块已启动", "试听一句"]
-        assert client.get("/api/announcements/999/audio").status_code == 404
-        assert client.post("/api/announcements/999/ack").status_code == 404
+        assert tts.texts == ["欢迎回来"]
 
 
 def test_input_validation(tmp_path):

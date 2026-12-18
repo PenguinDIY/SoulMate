@@ -71,6 +71,7 @@
       <div class="announcement-bar" id="announcement-bar" hidden>
         <span class="announcement-kicker">条件播报</span>
         <span class="announcement-text" id="announcement-text"></span>
+        <span class="announcement-hint" id="announcement-hint" hidden>浏览器拦截了自动播放，点击页面任意位置播放</span>
         <button class="btn btn-ghost btn-sm" type="button" id="announcement-replay">重播</button>
         <button class="text-btn" type="button" id="announcement-dismiss">收起</button>
       </div>
@@ -173,10 +174,9 @@
         <div class="section-heading">
           <div>
             <span class="eyebrow">EVENT PHRASES</span>
-            <h2>特定操作发生时，播放一句话</h2>
-            <p>条件由 SoulMate 固定提供，和说话内容无关。每个条件下可以配置多条语句，触发时随机选择一条；保存后立即生效，播放使用已配置的 TTS（CosyVoice / OpenAI TTS）。</p>
+            <h2>服务启动或退出时，播放一句话</h2>
+            <p>目前固定为“启动服务”和“退出服务”两种条件，和说话内容无关。每个条件下可以独立新增或删除多条语句，触发时随机选择一条；保存后立即生效。播报默认由运行 SoulMate 的这台机器的系统扬声器直接播放，不受浏览器自动播放限制；仅当本机播放失败时才回退到页面播放。</p>
           </div>
-          <button class="btn btn-ghost btn-sm" id="announcement-add-btn" type="button">新增语句</button>
         </div>
         <div class="card announcement-card">
           <form id="announcement-form">

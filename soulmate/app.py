@@ -53,7 +53,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await manager.start()
-        manager.emit_event("service_start")
+        manager.trigger_event("service_start")
         try:
             yield
         finally:
@@ -177,17 +177,6 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except AdapterError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        action_events = {
-            ("wake", "restart"): "kws_restart",
-            ("wake", "enable"): "kws_enable",
-            ("wake", "disable"): "kws_disable",
-            ("llm", "switch_persona"): "persona_switch",
-            ("llm", "set_default_model"): "model_default",
-            ("llm", "reset_latest_session"): "session_reset",
-        }
-        event = action_events.get((role, str(payload.get("action") or "")))
-        if event:
-            manager.emit_event(event)
         return {"remote": result}
 
     @app.post("/api/modules/{role}/launch")
@@ -196,12 +185,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
         try:
             launched = await asyncio.to_thread(manager.launch_local_module, role)
         except LaunchError as exc:
-            manager.emit_event("module_failed", role)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if launched.get("state") == "running":
-            manager.emit_event("module_launch", role)
-        else:
-            manager.emit_event("module_failed", role)
         return {"launch": launched}
 
     @app.post("/api/wake-words/sync")

@@ -17,7 +17,7 @@
     overview: ['总览', '你的四个语音模块，正在一条链路上呼吸。'],
     studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过四个模块。'],
     modules: ['模块管理', '统一管理四个项目的连接、参数与远端设置。'],
-    announcements: ['条件语句', '在启动、关闭和特定操作发生时，播放你配置的固定语句。'],
+    announcements: ['条件语句', '在服务启动和退出时，通过本机系统扬声器播放你为每个条件配置的语句。'],
     runs: ['运行记录', '每一次语音的来龙去脉都保存在本地。']
   };
   const state = {
@@ -30,6 +30,7 @@
   };
   let toastTimer = null;
   let pollingStarted = false;
+  let announcementUnlockArmed = false;
 
   function esc(value) {
     return String(value ?? '').replace(/[&<>"']/g, (ch) => (
@@ -916,13 +917,8 @@ function renderStudioRecent() {
     return state.eventOptions.find((item) => item.key === key) || null;
   }
 
-  function phraseRowHtml(phrase) {
+  function phraseRowHtml(eventKey, phrase) {
     const item = phrase || {};
-    const fallback = state.eventOptions[0] ? state.eventOptions[0].key : 'service_start';
-    const eventKey = item.event || fallback;
-    const def = eventDef(eventKey);
-    const eventOptions = state.eventOptions.map((option) => `<option value="${esc(option.key)}" ${option.key === eventKey ? 'selected' : ''}>${esc(option.label)}</option>`).join('');
-    const moduleOptions = `<option value="">任意模块</option>` + ROLES.map((role) => `<option value="${role}" ${item.module === role ? 'selected' : ''}>${esc(ROLE_SHORT[role])}</option>`).join('');
     return `<div class="phrase-row" data-phrase-row>
       <div class="phrase-row-head">
         <label class="check-line"><input type="checkbox" data-field="enabled" ${item.enabled === false ? '' : 'checked'}><span>启用</span></label>
@@ -931,21 +927,8 @@ function renderStudioRecent() {
           <button class="text-btn" type="button" data-remove-phrase>删除</button>
         </div>
       </div>
-      <div class="form-grid phrase-grid">
-        <div class="field">
-          <span class="field-label">固定条件</span>
-          <select data-field="event">${eventOptions}</select>
-          <div class="help" data-event-help>${esc(def ? def.detail : '')}</div>
-        </div>
-        <div class="field" data-module-field ${def && def.module_scoped ? '' : 'hidden'}>
-          <span class="field-label">限定模块</span>
-          <select data-field="module">${moduleOptions}</select>
-          <div class="help">留空表示任意模块。</div>
-        </div>
-        <div class="field is-full">
-          <span class="field-label">播放语句</span>
-          <textarea rows="2" maxlength="500" data-field="text" placeholder="例如：SoulMate 已启动，随时待命。">${esc(item.text || '')}</textarea>
-        </div>
+      <div class="field phrase-text-field">
+        <textarea rows="2" maxlength="500" data-field="text" placeholder="例如：SoulMate 已启动，随时待命。">${esc(item.text || '')}</textarea>
       </div>
     </div>`;
   }
@@ -953,21 +936,36 @@ function renderStudioRecent() {
   function renderAnnouncements() {
     const wrap = $('#announcement-rows');
     if (!wrap || !state.config) return;
-    const phrases = state.config.event_phrases || [];
-    if (!phrases.length) {
-      wrap.innerHTML = '<div class="empty-state"><p>还没有条件语句。点击右上角“新增语句”，选择固定条件并填写要播放的句子。</p></div>';
+    if (!state.eventOptions.length) {
+      wrap.innerHTML = '<div class="empty-state"><p>没有可用的固定条件。</p></div>';
       return;
     }
-    wrap.innerHTML = phrases.map(phraseRowHtml).join('');
+    const phrases = state.config.event_phrases || [];
+    wrap.innerHTML = state.eventOptions.map((def) => {
+      const items = phrases.filter((item) => item.event === def.key);
+      const rows = items.length
+        ? items.map((item) => phraseRowHtml(def.key, item)).join('')
+        : '<div class="empty-state compact"><p>还没有语句，点击“新增语句”添加。</p></div>';
+      return `<section class="phrase-group" data-phrase-group="${esc(def.key)}">
+        <div class="phrase-group-head">
+          <div><h3>${esc(def.label)}</h3><p class="help">${esc(def.detail)}</p></div>
+          <button class="btn btn-ghost btn-sm" type="button" data-add-phrase="${esc(def.key)}">新增语句</button>
+        </div>
+        <div class="phrase-group-rows" data-phrase-rows="${esc(def.key)}">${rows}</div>
+      </section>`;
+    }).join('');
   }
 
-  function appendPhraseRow() {
-    const wrap = $('#announcement-rows');
-    if (!wrap) return;
-    const empty = $('.empty-state', wrap);
+  function appendPhraseRow(eventKey) {
+    const key = eventDef(eventKey) ? eventKey : (state.eventOptions[0] ? state.eventOptions[0].key : 'service_start');
+    const group = $(`[data-phrase-group="${key}"]`);
+    if (!group) return;
+    const rowsBox = $('[data-phrase-rows]', group);
+    if (!rowsBox) return;
+    const empty = $('.empty-state', rowsBox);
     if (empty) empty.remove();
-    wrap.insertAdjacentHTML('beforeend', phraseRowHtml({ event: state.eventOptions[0] ? state.eventOptions[0].key : 'service_start', module: '', text: '', enabled: true }));
-    const rows = $$('[data-phrase-row]', wrap);
+    rowsBox.insertAdjacentHTML('beforeend', phraseRowHtml(key, { text: '', enabled: true }));
+    const rows = $$('[data-phrase-row]', rowsBox);
     const row = rows[rows.length - 1];
     const textarea = row ? row.querySelector('[data-field="text"]') : null;
     if (textarea) textarea.focus();
@@ -978,21 +976,19 @@ function renderStudioRecent() {
     if (!form) return;
     const phrases = [];
     let missing = false;
-    $$('[data-phrase-row]', form).forEach((row) => {
-      const eventSelect = row.querySelector('[data-field="event"]');
-      const textField = row.querySelector('[data-field="text"]');
-      const enabledField = row.querySelector('[data-field="enabled"]');
-      const moduleField = row.querySelector('[data-field="module"]');
-      const text = textField ? textField.value.trim() : '';
-      row.classList.toggle('is-invalid', !text);
-      if (!text) { missing = true; return; }
-      const eventKey = eventSelect ? eventSelect.value : 'service_start';
-      const def = eventDef(eventKey);
-      phrases.push({
-        event: eventKey,
-        module: def && def.module_scoped && moduleField ? moduleField.value : '',
-        text,
-        enabled: !!(enabledField && enabledField.checked)
+    $$('[data-phrase-group]', form).forEach((group) => {
+      const eventKey = group.dataset.phraseGroup || '';
+      $$('[data-phrase-row]', group).forEach((row) => {
+        const textField = row.querySelector('[data-field="text"]');
+        const enabledField = row.querySelector('[data-field="enabled"]');
+        const text = textField ? textField.value.trim() : '';
+        row.classList.toggle('is-invalid', !text);
+        if (!text) { missing = true; return; }
+        phrases.push({
+          event: eventKey,
+          text,
+          enabled: !!(enabledField && enabledField.checked)
+        });
       });
     });
     if (missing) { toast('请填写每条语句的文本，或删除空行', 'error'); return; }
@@ -1054,8 +1050,53 @@ function renderStudioRecent() {
     return response.blob();
   }
 
+  function setAnnouncementHint(blocked) {
+    const hint = $('#announcement-hint');
+    if (hint) hint.hidden = !blocked;
+  }
+
+  function disarmAnnouncementUnlock() {
+    if (!announcementUnlockArmed) return;
+    announcementUnlockArmed = false;
+    document.removeEventListener('pointerdown', onAnnouncementUnlock, true);
+    document.removeEventListener('keydown', onAnnouncementUnlock, true);
+  }
+
+  function onAnnouncementUnlock(event) {
+    const target = event && event.target;
+    disarmAnnouncementUnlock();
+    if (target && target.closest && target.closest('#announcement-replay, #announcement-dismiss')) return;
+    playAnnouncementAudio().then((ok) => {
+      if (!ok) toast('仍无法播放，请点击顶部“重播”或检查浏览器音频权限', 'error');
+    });
+  }
+
+  function armAnnouncementUnlock() {
+    if (announcementUnlockArmed) return;
+    announcementUnlockArmed = true;
+    document.addEventListener('pointerdown', onAnnouncementUnlock, true);
+    document.addEventListener('keydown', onAnnouncementUnlock, true);
+  }
+
+  async function playAnnouncementAudio() {
+    const audio = state.lastAnnouncementAudio;
+    if (!audio) return false;
+    try {
+      audio.currentTime = 0;
+      await audio.play();
+      disarmAnnouncementUnlock();
+      setAnnouncementHint(false);
+      return true;
+    } catch (err) {
+      setAnnouncementHint(true);
+      armAnnouncementUnlock();
+      return false;
+    }
+  }
+
   async function handleAnnouncement(item) {
     showAnnouncementBar(item.text || '');
+    setAnnouncementHint(false);
     if (item.audio_url) {
       try {
         const blob = await fetchAudioBlob(item.audio_url);
@@ -1063,10 +1104,8 @@ function renderStudioRecent() {
         const url = URL.createObjectURL(blob);
         state.lastAnnouncementObjectUrl = url;
         state.lastAnnouncementAudio = new Audio(url);
-        try {
-          await state.lastAnnouncementAudio.play();
-        } catch (err) {
-          toast('浏览器阻止了自动播放，点击页面顶部的“重播”。');
+        if (!(await playAnnouncementAudio())) {
+          toast('浏览器拦截了自动播放，点击页面任意位置播放提示。');
         }
       } catch (err) {
         if (err.message !== '需要访问令牌') toast('条件播报播放失败：' + err.message, 'error');
@@ -1079,14 +1118,10 @@ function renderStudioRecent() {
   }
 
   function replayAnnouncement() {
-    if (!state.lastAnnouncementAudio) return;
-    try {
-      state.lastAnnouncementAudio.currentTime = 0;
-      const played = state.lastAnnouncementAudio.play();
-      if (played && played.catch) played.catch(() => toast('无法播放，请检查浏览器音频权限', 'error'));
-    } catch (err) {
-      toast('无法播放，请检查浏览器音频权限', 'error');
-    }
+    disarmAnnouncementUnlock();
+    playAnnouncementAudio().then((ok) => {
+      if (!ok) toast('无法播放，请检查浏览器音频权限', 'error');
+    });
   }
 
   async function pollAnnouncements() {
@@ -1255,12 +1290,17 @@ function onClick(event) {
     if (event.target.closest('#module-test-btn')) { testModule(); return; }
     if (event.target.closest('#module-start-btn')) { launchModule(); return; }
     if (event.target.closest('#wake-sync-btn')) { syncWakeWords(); return; }
-    if (event.target.closest('#announcement-add-btn')) { appendPhraseRow(); return; }
+    const addPhrase = event.target.closest('[data-add-phrase]');
+    if (addPhrase) { appendPhraseRow(addPhrase.dataset.addPhrase); return; }
     const removePhrase = event.target.closest('[data-remove-phrase]');
     if (removePhrase) {
       const row = removePhrase.closest('[data-phrase-row]');
+      const group = removePhrase.closest('[data-phrase-group]');
       if (row) row.remove();
-      if (!$$('[data-phrase-row]').length) renderAnnouncements();
+      const rowsBox = group ? group.querySelector('[data-phrase-rows]') : null;
+      if (rowsBox && !rowsBox.querySelector('[data-phrase-row]')) {
+        rowsBox.innerHTML = '<div class="empty-state compact"><p>还没有语句，点击“新增语句”添加。</p></div>';
+      }
       return;
     }
     const previewBtn = event.target.closest('[data-preview-phrase]');
@@ -1374,17 +1414,6 @@ async function onSubmit(event) {
       draft.api_key = '';
       draft.clear_api_key = false;
       renderModuleForm();
-      return;
-    }
-    if (target.matches('#announcement-rows select[data-field="event"]')) {
-      const row = target.closest('[data-phrase-row]');
-      const def = eventDef(target.value);
-      if (row) {
-        const moduleField = row.querySelector('[data-module-field]');
-        const help = row.querySelector('[data-event-help]');
-        if (moduleField) moduleField.hidden = !(def && def.module_scoped);
-        if (help) help.textContent = def ? def.detail : '';
-      }
       return;
     }
     if (target.matches('#module-form [data-launch-sync]')) {
