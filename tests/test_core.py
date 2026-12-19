@@ -961,6 +961,18 @@ def test_access_token_guard(monkeypatch, tmp_path):
         assert client.get("/static/app.js").status_code == 200
 
 
+def test_sidebar_has_single_offload_toggle(tmp_path):
+    app = make_app(make_store(tmp_path))
+    with TestClient(app) as client:
+        html = client.get("/").text
+        script = client.get("/static/app.js").text
+        assert 'id="sidebar-offload-toggle"' in html
+        assert 'data-offload-action' not in html
+        assert "data-offload-action" not in script
+        assert "sidebar-offload-toggle" in script
+        assert "toggleOffload" in script
+
+
 def test_config_hot_switch_through_api(tmp_path):
     store = make_store(tmp_path)
     app = make_app(store)

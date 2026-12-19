@@ -26,6 +26,7 @@
     remoteErrors: {}, moduleLaunch: {}, moduleLaunchErrors: {}, activeRun: null, activeTimer: null, seenKws: new Set(),
     seenRuns: new Set(), autoplayed: new Set(), mic: null, micTimer: null,
     recording: false, micStart: 0, runsSignature: '', loaded: false, autoPlay: false,
+    offloadBusy: false,
     eventOptions: [], announcementPolling: false, lastAnnouncementAudio: '', lastAnnouncementObjectUrl: ''
   };
   let toastTimer = null;
@@ -135,6 +136,64 @@
     return state.status && state.status.modules ? state.status.modules.find((item) => item.role === role) : null;
   }
 
+  function ttsOffloadInfo() {
+    const item = healthFor('tts');
+    const offload = item && item.info && item.info.offload;
+    return { item, offload: offload && typeof offload === 'object' ? offload : null };
+  }
+
+  function updateOffloadToggle() {
+    const button = $('#sidebar-offload-toggle');
+    if (!button) return;
+    const label = $('#sidebar-offload-state');
+    const { item, offload } = ttsOffloadInfo();
+    const setText = (text) => { if (label) label.textContent = text; };
+    button.classList.remove('is-on');
+    button.setAttribute('aria-pressed', 'false');
+    if (!item) {
+      setText('未检测到 CosyVoice');
+      button.disabled = true;
+      button.title = '还没有 TTS 模块状态';
+      return;
+    }
+    if (!item.enabled) {
+      setText('CosyVoice 已停用');
+      button.disabled = true;
+      button.title = 'TTS 模块已停用';
+      return;
+    }
+    if (!item.ok) {
+      setText('CosyVoice 离线');
+      button.disabled = true;
+      button.title = 'CosyVoice 服务当前不可达';
+      return;
+    }
+    if (!offload) {
+      setText('当前 TTS 不支持显存搬运');
+      button.disabled = true;
+      button.title = '当前适配器没有提供显存搬运接口';
+      return;
+    }
+    const loaded = !!offload.loaded;
+    const paused = !!offload.paused;
+    const active = Number(offload.active_requests || 0);
+    const stateName = offload.state || '';
+    let text;
+    let disabled = !!state.offloadBusy;
+    if (state.offloadBusy) text = '正在搬运…';
+    else if (stateName === 'loading') { text = '正在加载到显存…'; disabled = true; }
+    else if (stateName === 'offloading') { text = '正在释放显存…'; disabled = true; }
+    else if (paused && !loaded) { text = '游戏保护中 · 暂不加载'; disabled = true; }
+    else if (loaded) text = active ? '合成中 · 点击释放显存' : '已占用显存 · 点击释放';
+    else if (stateName === 'error') text = '状态异常 · 点击重试加载';
+    else text = '已换出到内存 · 点击加载';
+    button.disabled = disabled;
+    button.classList.toggle('is-on', loaded);
+    button.setAttribute('aria-pressed', loaded ? 'true' : 'false');
+    button.title = disabled ? text : (loaded ? '点击把模型释放到内存' : '点击把模型加载到显存');
+    setText(text);
+  }
+
   function healthDot(item) {
     if (!item || item.status === 'disabled') return '';
     if (item.ok) return 'is-ok';
@@ -224,6 +283,7 @@
       initDrafts();
       setVersion();
       updateTopStatus();
+      updateOffloadToggle();
       updateStudioWatch();
       closeTokenModal();
       state.loaded = true;
@@ -248,6 +308,7 @@
     try {
       state.status = await request('/api/status');
       updateTopStatus();
+      updateOffloadToggle();
       updateStudioWatch();
       updateModuleDots();
       if (state.view === 'overview') renderOverview();
@@ -706,17 +767,10 @@ function renderModuleTabs() {
     if (active) badges.push(`<span class="badge warn">进行中请求 ${active}</span>`);
     if (off.process_vram_mb != null) badges.push(`<span class="badge muted">进程显存 ${Math.round(Number(off.process_vram_mb))} MB</span>`);
     badges.push(`<span class="badge muted">PyTorch 已分配 ${Math.round(torch)} MB</span>`);
-    const offloadDisabled = !loaded || off.state === 'offloading';
-    const loadDisabled = loaded || paused || off.state === 'loading';
     return `<div class="remote-block" id="tts-offload-block">
       <div class="remote-title">显存搬运 <span class="tiny-badge">VRAM ⇄ RAM</span></div>
       <div class="remote-health">${badges.join('')}</div>
-      <div class="remote-actions">
-        <button class="btn btn-ghost btn-sm" type="button" data-offload-action="offload" ${offloadDisabled ? 'disabled' : ''}>释放到内存</button>
-        <button class="btn btn-ghost btn-sm" type="button" data-offload-action="load" ${loadDisabled ? 'disabled' : ''}>加载到显存</button>
-        <button class="btn btn-ghost btn-sm" type="button" data-offload-action="refresh">刷新状态</button>
-      </div>
-      <div class="remote-note">释放后下一次语音合成会自动搬回显存，游戏前点“释放到内存”即可少占显卡。${paused ? ' 当前检测到全屏应用，游戏退出前暂停加载。' : ''}</div>
+      <div class="remote-note">使用左侧边栏的「显存搬运」开关一键切换；释放后下一次语音合成会自动搬回显存。${paused ? ' 当前检测到全屏应用，游戏退出前暂停加载。' : ''}</div>
     </div>`;
   }
 
@@ -1370,6 +1424,25 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     }
   }
 
+  async function toggleOffload() {
+    const button = $('#sidebar-offload-toggle');
+    const { item, offload } = ttsOffloadInfo();
+    if (!button || button.disabled || state.offloadBusy || !item || !item.enabled || !item.ok || !offload) return;
+    const action = offload.loaded ? 'offload' : 'load';
+    state.offloadBusy = true;
+    updateOffloadToggle();
+    try {
+      await remoteAction(
+        'tts',
+        { action },
+        action === 'offload' ? '已释放到内存' : '已加载到显存'
+      );
+    } finally {
+      state.offloadBusy = false;
+      updateOffloadToggle();
+    }
+  }
+
   function setModuleOption(key, value) {
     if (state.view !== 'modules') return;
     const role = state.selectedRole;
@@ -1398,6 +1471,7 @@ async function remoteAction(role, payload, successText = '操作已完成') {
 function onClick(event) {
     const viewTarget = event.target.closest('[data-view]');
     if (viewTarget) { navigate(viewTarget.dataset.view); return; }
+    if (event.target.closest('#sidebar-offload-toggle')) { toggleOffload(); return; }
     const gotoRole = event.target.closest('[data-goto-role]');
     if (gotoRole) { state.selectedRole = gotoRole.dataset.gotoRole; navigate('modules'); return; }
     const tab = event.target.closest('[data-module-tab]');
@@ -1451,25 +1525,6 @@ function onClick(event) {
       return;
     }
     if (event.target.closest('#animus-reset-session')) { remoteAction('llm', { action: 'reset_latest_session' }); return; }
-    const offloadButton = event.target.closest('[data-offload-action]');
-    if (offloadButton) {
-      const action = offloadButton.dataset.offloadAction;
-      if (action === 'refresh') { loadRemote('tts'); return; }
-      const original = offloadButton.textContent;
-      offloadButton.disabled = true;
-      offloadButton.textContent = '处理中…';
-      remoteAction(
-        'tts',
-        { action },
-        action === 'offload' ? '已释放到内存' : '已加载到显存'
-      ).finally(() => {
-        if (offloadButton.isConnected) {
-          offloadButton.disabled = false;
-          offloadButton.textContent = original;
-        }
-      });
-      return;
-    }
     const voice = event.target.closest('[data-voice]');
     if (voice) { setModuleOption('voice', voice.dataset.voice); return; }
     if (event.target.closest('#refresh-runs')) { pollRuns(); return; }
