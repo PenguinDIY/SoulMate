@@ -1243,6 +1243,11 @@ def test_sidebar_has_single_offload_toggle(tmp_path):
         assert "data-offload-action" not in script
         assert "sidebar-offload-toggle" in script
         assert "toggleOffload" in script
+        assert "四个独立项目" not in html
+        assert 'id="bulk-module-result"' not in html
+        assert 'id="bulk-result-modal"' in html
+        assert "closeBulkResultPopup" in script
+        assert "bulkResultTimer = setTimeout(closeBulkResultPopup, 3000)" in script
 
 
 def test_config_hot_switch_through_api(tmp_path):

@@ -30,6 +30,7 @@
     eventOptions: [], announcementPolling: false, lastAnnouncementAudio: '', lastAnnouncementObjectUrl: ''
   };
   let toastTimer = null;
+  let bulkResultTimer = null;
   let pollingStarted = false;
   let announcementUnlockArmed = false;
 
@@ -903,9 +904,18 @@ function renderModuleTabs() {
     }
   }
 
+  function closeBulkResultPopup() {
+    if (bulkResultTimer) {
+      clearTimeout(bulkResultTimer);
+      bulkResultTimer = null;
+    }
+    const modal = $('#bulk-result-modal');
+    if (modal) modal.hidden = true;
+  }
+
   function renderBulkModuleResults(results, action) {
-    const wrap = $('#bulk-module-result');
-    if (!wrap) return;
+    const modal = $('#bulk-result-modal');
+    if (!modal) return;
     const title = action === 'start' ? '一键启动结果' : '一键关闭结果';
     const eyebrow = action === 'start' ? 'BULK START' : 'BULK STOP';
     const rows = (results || []).map((item) => {
@@ -914,8 +924,15 @@ function renderModuleTabs() {
       const cls = item.skipped ? 'muted' : (item.ok ? 'ok' : 'err');
       return `<div class="bulk-result-row"><div class="bulk-result-title"><strong>${esc(label)}</strong><span class="badge ${cls}">${badge}</span></div><span class="bulk-result-message">${esc(item.message || '')}</span></div>`;
     }).join('');
-    wrap.hidden = false;
-    wrap.innerHTML = `<div class="card-head"><div><span class="eyebrow">${eyebrow}</span><h2>${title}</h2></div><button class="text-btn" type="button" data-dismiss-bulk>收起</button></div><div class="bulk-results">${rows}</div>`;
+    const eyebrowEl = $('#bulk-result-eyebrow');
+    const titleEl = $('#bulk-result-title');
+    const body = $('#bulk-result-body');
+    if (eyebrowEl) eyebrowEl.textContent = eyebrow;
+    if (titleEl) titleEl.textContent = title;
+    if (body) body.innerHTML = rows || '<div class="empty-state compact"><p>没有结果</p></div>';
+    modal.hidden = false;
+    if (bulkResultTimer) clearTimeout(bulkResultTimer);
+    bulkResultTimer = setTimeout(closeBulkResultPopup, 3000);
   }
 
   async function runBulkModuleAction(action) {
@@ -937,13 +954,6 @@ function renderModuleTabs() {
         }
       });
       renderBulkModuleResults(results, action);
-      const failed = results.filter((item) => !item.ok && !item.skipped).length;
-      const skipped = results.filter((item) => item.skipped).length;
-      if (failed) {
-        toast(`${start ? '一键启动' : '一键关闭'}完成，但有 ${failed} 个模块失败`, 'error');
-      } else {
-        toast(`${start ? '一键启动' : '一键关闭'}完成${skipped ? `（跳过 ${skipped} 个不支持本地的模块）` : ''}`);
-      }
       refreshStatus();
       if (state.view === 'modules') {
         renderModuleTabs();
@@ -1492,9 +1502,8 @@ function onClick(event) {
     if (event.target.closest('#module-start-btn')) { launchModule(); return; }
     if (event.target.closest('#start-all-modules-btn')) { runBulkModuleAction('start'); return; }
     if (event.target.closest('#stop-all-modules-btn')) { runBulkModuleAction('stop'); return; }
-    if (event.target.closest('[data-dismiss-bulk]')) {
-      const box = $('#bulk-module-result');
-      if (box) box.hidden = true;
+    if (event.target.closest('#bulk-result-close') || event.target === $('#bulk-result-modal')) {
+      closeBulkResultPopup();
       return;
     }
     if (event.target.closest('#shutdown-service-btn')) { shutdownService(); return; }
@@ -1665,6 +1674,10 @@ async function onSubmit(event) {
   function onKeydown(event) {
     if (event.key === 'Escape' && !$('#token-modal').hidden) {
       closeTokenModal();
+      return;
+    }
+    if (event.key === 'Escape' && !$('#bulk-result-modal').hidden) {
+      closeBulkResultPopup();
       return;
     }
     if (event.key !== 'Enter' && event.key !== ' ') return;
