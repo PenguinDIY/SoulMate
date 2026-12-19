@@ -1245,9 +1245,10 @@ def test_sidebar_has_single_offload_toggle(tmp_path):
         assert "toggleOffload" in script
         assert "四个独立项目" not in html
         assert 'id="bulk-module-result"' not in html
-        assert 'id="bulk-result-modal"' in html
-        assert "closeBulkResultPopup" in script
-        assert "bulkResultTimer = setTimeout(closeBulkResultPopup, 3000)" in script
+        assert 'id="bulk-result-modal"' not in html
+        assert 'id="bulk-notice"' in html
+        assert "hideBulkNotice" in script
+        assert "bulkNoticeTimer = setTimeout(hideBulkNotice, 3000)" in script
 
 
 def test_config_hot_switch_through_api(tmp_path):

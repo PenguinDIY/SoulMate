@@ -30,7 +30,7 @@
     eventOptions: [], announcementPolling: false, lastAnnouncementAudio: '', lastAnnouncementObjectUrl: ''
   };
   let toastTimer = null;
-  let bulkResultTimer = null;
+  let bulkNoticeTimer = null;
   let pollingStarted = false;
   let announcementUnlockArmed = false;
 
@@ -904,35 +904,32 @@ function renderModuleTabs() {
     }
   }
 
-  function closeBulkResultPopup() {
-    if (bulkResultTimer) {
-      clearTimeout(bulkResultTimer);
-      bulkResultTimer = null;
+  function hideBulkNotice() {
+    if (bulkNoticeTimer) {
+      clearTimeout(bulkNoticeTimer);
+      bulkNoticeTimer = null;
     }
-    const modal = $('#bulk-result-modal');
-    if (modal) modal.hidden = true;
+    const notice = $('#bulk-notice');
+    if (notice) notice.classList.remove('is-visible', 'is-error');
   }
 
   function renderBulkModuleResults(results, action) {
-    const modal = $('#bulk-result-modal');
-    if (!modal) return;
-    const title = action === 'start' ? '一键启动结果' : '一键关闭结果';
-    const eyebrow = action === 'start' ? 'BULK START' : 'BULK STOP';
-    const rows = (results || []).map((item) => {
-      const label = ROLE_SHORT[item.role] || item.role;
-      const badge = item.skipped ? '跳过' : (item.ok ? '成功' : '失败');
-      const cls = item.skipped ? 'muted' : (item.ok ? 'ok' : 'err');
-      return `<div class="bulk-result-row"><div class="bulk-result-title"><strong>${esc(label)}</strong><span class="badge ${cls}">${badge}</span></div><span class="bulk-result-message">${esc(item.message || '')}</span></div>`;
-    }).join('');
-    const eyebrowEl = $('#bulk-result-eyebrow');
-    const titleEl = $('#bulk-result-title');
-    const body = $('#bulk-result-body');
-    if (eyebrowEl) eyebrowEl.textContent = eyebrow;
-    if (titleEl) titleEl.textContent = title;
-    if (body) body.innerHTML = rows || '<div class="empty-state compact"><p>没有结果</p></div>';
-    modal.hidden = false;
-    if (bulkResultTimer) clearTimeout(bulkResultTimer);
-    bulkResultTimer = setTimeout(closeBulkResultPopup, 3000);
+    const notice = $('#bulk-notice');
+    if (!notice) return;
+    const title = action === 'start' ? '一键启动' : '一键关闭';
+    const items = results || [];
+    const failed = items.filter((item) => !item.ok && !item.skipped);
+    const skipped = items.filter((item) => item.skipped).length;
+    const succeeded = items.filter((item) => item.ok && !item.skipped).length;
+    const failedNames = failed.map((item) => ROLE_SHORT[item.role] || item.role).join('、');
+    const parts = [`${title}完成：成功 ${succeeded} 个`];
+    if (skipped) parts.push(`跳过 ${skipped} 个`);
+    if (failed.length) parts.push(`失败 ${failed.length} 个${failedNames ? `（${failedNames}）` : ''}`);
+    notice.textContent = parts.join('，');
+    notice.classList.toggle('is-error', failed.length > 0);
+    notice.classList.add('is-visible');
+    if (bulkNoticeTimer) clearTimeout(bulkNoticeTimer);
+    bulkNoticeTimer = setTimeout(hideBulkNotice, 3000);
   }
 
   async function runBulkModuleAction(action) {
@@ -1502,10 +1499,6 @@ function onClick(event) {
     if (event.target.closest('#module-start-btn')) { launchModule(); return; }
     if (event.target.closest('#start-all-modules-btn')) { runBulkModuleAction('start'); return; }
     if (event.target.closest('#stop-all-modules-btn')) { runBulkModuleAction('stop'); return; }
-    if (event.target.closest('#bulk-result-close') || event.target === $('#bulk-result-modal')) {
-      closeBulkResultPopup();
-      return;
-    }
     if (event.target.closest('#shutdown-service-btn')) { shutdownService(); return; }
     if (event.target.closest('#wake-sync-btn')) { syncWakeWords(); return; }
     const addPhrase = event.target.closest('[data-add-phrase]');
@@ -1674,10 +1667,6 @@ async function onSubmit(event) {
   function onKeydown(event) {
     if (event.key === 'Escape' && !$('#token-modal').hidden) {
       closeTokenModal();
-      return;
-    }
-    if (event.key === 'Escape' && !$('#bulk-result-modal').hidden) {
-      closeBulkResultPopup();
       return;
     }
     if (event.key !== 'Enter' && event.key !== ' ') return;
