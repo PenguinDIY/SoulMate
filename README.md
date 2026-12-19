@@ -137,7 +137,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 - **总览**：四个模块的在线/离线/加载中/已停用状态、KWS 监听器状态、运行数量汇总与最近运行；顶部状态持续轮询。侧栏“退出服务”可在确认后关闭 SoulMate 进程（会先播放退出条件语句）。
 - **语音实验**：麦克风录音、上传音频、输入文字；勾选“自动播放回复”控制是否自动播放合成音频。运行中显示各阶段和流式回复，最近一次结果保留在页面上。
-- **模块管理**：分页配置四个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。唤醒页还提供独立的**唤醒词词表**编辑器，并可把词表同步到本地 KWS 项目（写入 `config/keywords_raw.txt`、运行 `scripts/build-keywords.ps1`，并**完整重启 KWS 服务进程**让新关键词生效）。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程；页面顶部提供“一键启动”和“一键关闭”来批量处理四个本地模块。保存后立即热切换。
+- **模块管理**：分页配置四个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。CosyVoice 页的远端卡片还提供**显存搬运**按钮，可直接把合成模型在显存和内存之间搬运。唤醒页还提供独立的**唤醒词词表**编辑器，并可把词表同步到本地 KWS 项目（写入 `config/keywords_raw.txt`、运行 `scripts/build-keywords.ps1`，并**完整重启 KWS 服务进程**让新关键词生效）。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程；页面顶部提供“一键启动”和“一键关闭”来批量处理四个本地模块。保存后立即热切换。
 - **条件语句**：目前固定为“启动服务”和“退出服务”两个条件，每个条件下可以独立新增、删除多条要播放的语句；触发时随机选择一条，通过已配置的 TTS 合成后**由运行 SoulMate 的主机系统音频直接播放**，不依赖浏览器自动播放权限；只有本机播放失败时才回退到页面播放。
 - **运行记录**：查看每次运行的来源、状态、输入、转写、流式与最终回复、各阶段耗时和错误；可播放输出音频、回看输入音频。若启用了令牌，可通过侧栏“访问令牌”重新输入（保存在浏览器 `localStorage`）。
 
@@ -172,6 +172,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 使用前必须先在 **CosyVoice 自身 WebUI 保存至少一个音色**；SoulMate 不提供创建音色的接口。选项：`voice`（已保存音色名；留空则自动使用 `/api/voices` 返回的第一个音色，没有保存音色时 TTS 阶段失败并提示先保存）、`speed`（默认 `1.0`，`0.5`–`2.0`）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。`cosyvoice` 请求 `POST /api/tts`，发送 `text`、`spk`、`speed`、`format: "wav"`、`stream: false`，并校验响应以 RIFF 开头；健康检查/音色列表使用 `/api/health`、`/api/voices`。也可选 `openai_tts`：额外有 `model` 选项，使用 `/audio/speech`，同样要求 WAV。
 
 若管线的 `clean_tts_text` 开启，合成前会移除代码块、HTML、URL、Markdown 图片/链接语法、强调符号和 emoji；原始回复仍原样写入运行记录。
+
+带显存换出管理的 CosyVoice（`penguindiy/local` 分支）在「模块管理 → 合成」的远端卡片显示**显存搬运**区域：当前在显存还是内存、空闲时间/换出阈值、活动请求数、PyTorch 显存占用，以及“释放到内存”“加载到显存”“刷新状态”按钮。按钮通过本项目的 `POST /api/modules/tts/actions`（`{"action": "offload" | "load"}`）转发到 CosyVoice 的 `POST /api/offload` / `POST /api/load`；`GET /api/modules/tts/remote` 的 `offload` 字段与 `/api/health` 的状态一致。CosyVoice 自身仍会在空闲时自动换出、游戏全屏时暂停加载；如果检测到全屏游戏，这里会显示“游戏保护”徽标并禁用“加载到显存”，退出游戏后会恢复。旧版 CosyVoice 没有这些接口时，卡片会提示升级，不影响语音合成。
 
 ### 管线参数
 
@@ -260,9 +262,9 @@ data/
 | POST | `/api/announcements/{id}/ack` | 页面确认已取得播报音频；关闭服务前会等待此确认 |
 | POST | `/api/announcements/preview` | JSON `{"text": "..."}`，用当前 TTS 合成试听 WAV |
 | POST | `/api/modules/{role}/test` | 立即执行模块健康检查，返回延迟与详情 |
-| GET | `/api/modules/{role}/remote` | 读取远端信息（KWS 内核与阈值、Animus provider/人格/会话、CosyVoice 音色等） |
+| GET | `/api/modules/{role}/remote` | 读取远端信息（KWS 内核与阈值、Animus provider/人格/会话、CosyVoice 音色与显存搬运状态等） |
 | PUT | `/api/modules/wake/remote` | 更新 KWS 的 `speaker_threshold`、`wake_threshold`、`auto_transcribe` |
-| POST | `/api/modules/{role}/actions` | 远端动作：KWS `restart`/`enable`/`disable`；Animus `switch_persona`/`set_default_model`/`reset_latest_session` |
+| POST | `/api/modules/{role}/actions` | 远端动作：KWS `restart`/`enable`/`disable`；Animus `switch_persona`/`set_default_model`/`reset_latest_session`；CosyVoice `offload`/`load`（`load` 可带 `force: true`） |
 | POST | `/api/modules/{role}/launch` | 按当前已保存的模块配置拉起本地项目为独立进程，返回 PID、日志路径与启动结果；不支持或路径/运行时错误返回 400 |
 | POST | `/api/modules/start-all` | 一键启动四个角色中所有可本地启动的项目，返回逐个模块的结果；不支持本地的模块标记为跳过 |
 | POST | `/api/modules/stop-all` | 一键关闭端口和命令行特征匹配到的本地模块进程，返回逐个模块的结果；远程主机或不支持本地的模块跳过/报错 |

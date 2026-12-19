@@ -64,7 +64,7 @@ sequenceDiagram
 | `llm` | `chat(message, *, on_delta=None)` | 返回 `LLMResult`；Animus 通过 SSE 解析 `meta`/`delta`/`reasoning`/`done`/`error`/`state`/`memory`，`on_delta` 累积流式回复；`openai_llm` 非流式 |
 | `tts` | `synth(text)` | 返回 `TTSResult(audio, content_type)`；CosyVoice 在未指定音色时先调用 `/api/voices` 取第一个，并校验 WAV 的 RIFF 头 |
 
-`wake.KWSWakeAdapter` 的 `remote_update()` 只接受 `speaker_threshold`、`wake_threshold`、`auto_transcribe`；`remote_action()` 支持 `restart`、`enable`、`disable`。Animus 的 `remote_state()` 汇总 `/api/providers`、`/api/personas`、`/api/persona`、`/api/sessions`；动作包括 `switch_persona`、`set_default_model`、`reset_latest_session`。CosyVoice 的 `remote_state()` 返回音色列表。`manual` 唤醒仅有健康检查，不实现轮询。
+`wake.KWSWakeAdapter` 的 `remote_update()` 只接受 `speaker_threshold`、`wake_threshold`、`auto_transcribe`；`remote_action()` 支持 `restart`、`enable`、`disable`。Animus 的 `remote_state()` 汇总 `/api/providers`、`/api/personas`、`/api/persona`、`/api/sessions`；动作包括 `switch_persona`、`set_default_model`、`reset_latest_session`。CosyVoice 的 `remote_state()` 返回音色列表与 `/api/health` 中的 `offload` 状态，`remote_action()` 支持 `offload`、`load`（`load` 可带 `force`），分别转发到 CosyVoice 的 `POST /api/offload`、`POST /api/load`。`manual` 唤醒仅有健康检查，不实现轮询。
 
 适配器通过 `adapters/__init__.py` 的 `KINDS` 注册，并用 `ROLE_META` 提供角色标签和默认 kind。`role_metadata()` 根据类和 `option_fields()` 自动生成 `/api/adapters` 的元数据与面板表单结构。`create_adapter()` 是唯一按 `role + kind` 实例化适配器的入口。每个 kind 的 metadata 还包含 `launch.supported`、`launch.project_hint`、`launch.host_supported`，供面板显示本地启动能力。
 

@@ -679,13 +679,55 @@ function renderModuleTabs() {
     return `<div class="remote-block"><div class="remote-note">${esc(note)}</div></div>`;
   }
 
+  const OFFLOAD_STATE_LABEL = {
+    loaded: '已加载到显存', offloaded: '已换出到内存', loading: '正在加载到显存…',
+    offloading: '正在释放显存…', error: '显存状态异常'
+  };
+
+  function remoteOffloadHtml(remote) {
+    const off = remote.offload;
+    if (!off) {
+      return `<div class="remote-block"><div class="remote-note">当前 CosyVoice 服务未提供显存搬运接口；升级到带换出管理的版本后，这里会出现控制按钮。</div></div>`;
+    }
+    const loaded = !!off.loaded;
+    const paused = !!off.paused;
+    const idle = Number(off.idle_seconds || 0);
+    const timeout = Number(off.idle_timeout_seconds || 0);
+    const active = Number(off.active_requests || 0);
+    const torch = Number(off.torch_vram_allocated_mb || 0);
+    const label = OFFLOAD_STATE_LABEL[off.state] || off.state || '未知';
+    const badges = [
+      `<span class="badge ${loaded ? 'ok' : 'muted'}">${esc(label)}</span>`,
+       paused
+        ? `<span class="badge warn">游戏保护 · ${esc(off.game_process || '全屏应用')}</span>`
+        : (off.gaming_guard ? '<span class="badge muted">游戏保护已开启</span>' : '<span class="badge muted">游戏保护已关闭</span>'),
+      `<span class="badge muted">空闲 ${Math.round(idle)}s${timeout > 0 ? ' / 阈值 ' + Math.round(timeout) + 's' : ' / 自动换出关闭'}</span>`,
+    ];
+    if (active) badges.push(`<span class="badge warn">进行中请求 ${active}</span>`);
+    if (off.process_vram_mb != null) badges.push(`<span class="badge muted">进程显存 ${Math.round(Number(off.process_vram_mb))} MB</span>`);
+    badges.push(`<span class="badge muted">PyTorch 已分配 ${Math.round(torch)} MB</span>`);
+    const offloadDisabled = !loaded || off.state === 'offloading';
+    const loadDisabled = loaded || paused || off.state === 'loading';
+    return `<div class="remote-block" id="tts-offload-block">
+      <div class="remote-title">显存搬运 <span class="tiny-badge">VRAM ⇄ RAM</span></div>
+      <div class="remote-health">${badges.join('')}</div>
+      <div class="remote-actions">
+        <button class="btn btn-ghost btn-sm" type="button" data-offload-action="offload" ${offloadDisabled ? 'disabled' : ''}>释放到内存</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-offload-action="load" ${loadDisabled ? 'disabled' : ''}>加载到显存</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-offload-action="refresh">刷新状态</button>
+      </div>
+      <div class="remote-note">释放后下一次语音合成会自动搬回显存，游戏前点“释放到内存”即可少占显卡。${paused ? ' 当前检测到全屏应用，游戏退出前暂停加载。' : ''}</div>
+    </div>`;
+  }
+
   function remoteVoicesHtml(remote) {
+    const offloadBlock = remoteOffloadHtml(remote);
     const voices = remote.voices || [];
     if (!voices.length) {
-      return `<div class="remote-block"><div class="remote-note">CosyVoice 还没有已保存音色。请先在 CosyVoice WebUI 中保存一个音色。</div></div>`;
+      return `${offloadBlock}<div class="remote-block"><div class="remote-note">CosyVoice 还没有已保存音色。请先在 CosyVoice WebUI 中保存一个音色。</div></div>`;
     }
     const chips = voices.map((voice) => `<button class="voice-chip" type="button" data-voice="${esc(voice)}">${esc(voice)}</button>`).join('');
-    return `<div class="remote-block"><div class="remote-title">可用音色</div><div class="voice-chips">${chips}</div><div class="remote-note">点击音色名会填入上方管线选项，保存后生效。</div></div>`;
+    return `${offloadBlock}<div class="remote-block"><div class="remote-title">可用音色</div><div class="voice-chips">${chips}</div><div class="remote-note">点击音色名会填入上方管线选项，保存后生效。</div></div>`;
   }
 
   async function loadRemote(role) {
@@ -1317,12 +1359,12 @@ function renderStudioRecent() {
     }
   }
 
-async function remoteAction(role, payload) {
+async function remoteAction(role, payload, successText = '操作已完成') {
     try {
       await request(`/api/modules/${role}/actions`, { method: 'POST', body: payload });
-      toast('操作已完成');
-      refreshStatus();
-      loadRemote(role);
+      toast(successText);
+      await refreshStatus();
+      await loadRemote(role);
     } catch (err) {
       if (err.message !== '需要访问令牌') toast(err.message, 'error');
     }
@@ -1409,6 +1451,25 @@ function onClick(event) {
       return;
     }
     if (event.target.closest('#animus-reset-session')) { remoteAction('llm', { action: 'reset_latest_session' }); return; }
+    const offloadButton = event.target.closest('[data-offload-action]');
+    if (offloadButton) {
+      const action = offloadButton.dataset.offloadAction;
+      if (action === 'refresh') { loadRemote('tts'); return; }
+      const original = offloadButton.textContent;
+      offloadButton.disabled = true;
+      offloadButton.textContent = '处理中…';
+      remoteAction(
+        'tts',
+        { action },
+        action === 'offload' ? '已释放到内存' : '已加载到显存'
+      ).finally(() => {
+        if (offloadButton.isConnected) {
+          offloadButton.disabled = false;
+          offloadButton.textContent = original;
+        }
+      });
+      return;
+    }
     const voice = event.target.closest('[data-voice]');
     if (voice) { setModuleOption('voice', voice.dataset.voice); return; }
     if (event.target.closest('#refresh-runs')) { pollRuns(); return; }

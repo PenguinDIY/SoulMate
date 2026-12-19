@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from soulmate.adapters.base import ASRResult, AdapterError, HealthResult, LLMResult, TTSResult
+from soulmate.adapters.tts import CosyVoiceAdapter
 from soulmate.adapters.wake import ManualWakeAdapter, PollResult, WakeRecording
 from soulmate.app import create_app
 from soulmate.audio import audio_extension, clean_for_speech, strip_wake_prefix, wav_duration
@@ -614,6 +615,63 @@ def test_metadata_health_and_remote_endpoints(tmp_path):
         assert (
             client.post("/api/modules/asr/actions", json={"action": "x"}).status_code == 400
         )
+
+
+def test_cosyvoice_offload_state_and_actions(monkeypatch):
+    adapter = CosyVoiceAdapter({"base_url": "http://127.0.0.1:50000", "options": {}})
+    offload = {
+        "state": "loaded",
+        "loaded": True,
+        "idle_seconds": 3.5,
+        "idle_timeout_seconds": 60.0,
+        "gaming_guard": True,
+        "paused": False,
+        "active_requests": 0,
+        "torch_vram_allocated_mb": 1650.0,
+        "process_vram_mb": None,
+    }
+
+    async def fake_get_json(path, *, timeout=None, params=None):
+        if path == "/api/health":
+            return {"status": "ok", "device": "cuda", "offload": offload}
+        if path == "/api/voices":
+            return {"voices": ["alice"]}
+        raise AssertionError(path)
+
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    async def fake_request(method, path, *, timeout=None, **kwargs):
+        calls.append((method, path, kwargs, timeout))
+        return FakeResponse({"ok": True, "changed": True, "offload": {"state": "offloaded"}})
+
+    monkeypatch.setattr(adapter, "_get_json", fake_get_json)
+    monkeypatch.setattr(adapter, "_request", fake_request)
+
+    state = asyncio.run(adapter.remote_state())
+    assert state["voices"] == ["alice"]
+    assert state["offload"]["state"] == "loaded"
+    assert state["capabilities"]["actions"] is True
+    assert state["capabilities"]["offload"] is True
+
+    result = asyncio.run(adapter.remote_action({"action": "offload"}))
+    assert result["ok"] is True and result["action"] == "offload"
+    assert calls[-1][:2] == ("POST", "/api/offload")
+    assert calls[-1][2]["params"] == {"wait": "true", "timeout": "30"}
+    assert calls[-1][3] == 90.0
+
+    asyncio.run(adapter.remote_action({"action": "load", "force": True}))
+    assert calls[-1][:2] == ("POST", "/api/load")
+    assert calls[-1][2]["params"] == {"force": "true"}
+
+    with pytest.raises(ValueError):
+        asyncio.run(adapter.remote_action({"action": "bogus"}))
 
 
 def test_text_pipeline_success(tmp_path):

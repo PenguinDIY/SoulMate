@@ -52,7 +52,15 @@ class CosyVoiceAdapter(BaseAdapter):
             if isinstance(data, dict):
                 info = {
                     key: data.get(key)
-                    for key in ("sample_rate", "device", "gpu", "voices", "streaming", "formats")
+                    for key in (
+                        "sample_rate",
+                        "device",
+                        "gpu",
+                        "voices",
+                        "streaming",
+                        "formats",
+                        "offload",
+                    )
                 }
             return self._health(True, "ready", "", info, started)
         except Exception as exc:
@@ -94,17 +102,53 @@ class CosyVoiceAdapter(BaseAdapter):
         health = await self.health()
         voices: list[str] = []
         errors: list[str] = []
+        offload = health.info.get("offload") if health.ok else None
         if health.ok:
             try:
                 voices = await self.voices()
             except AdapterError as exc:
                 errors.append(str(exc))
         return {
-            "capabilities": {"voices": True},
+            "capabilities": {
+                "voices": True,
+                "actions": True,
+                "offload": isinstance(offload, dict),
+            },
             "health": health.as_dict(),
             "voices": voices,
+            "offload": offload if isinstance(offload, dict) else None,
             "errors": errors,
         }
+
+    async def remote_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action") or "")
+        if action == "offload":
+            params = {
+                "wait": "true" if payload.get("wait", True) else "false",
+                "timeout": str(payload.get("timeout", 30)),
+            }
+            response = await self._request(
+                "POST", "/api/offload", params=params, timeout=90.0
+            )
+        elif action == "load":
+            force = bool(payload.get("force"))
+            response = await self._request(
+                "POST",
+                "/api/load",
+                params={"force": "true" if force else "false"},
+                timeout=90.0,
+            )
+        else:
+            raise ValueError("Unsupported CosyVoice action")
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {"result": data}
+        result = dict(data)
+        result["action"] = action
+        return result
 
 
 class OpenAITTSAdapter(BaseAdapter):
