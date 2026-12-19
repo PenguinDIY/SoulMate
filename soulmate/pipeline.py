@@ -625,6 +625,36 @@ class PipelineManager:
         self._trim_announcements()
         return record
 
+    async def prepare_event_announcement(self, event: str) -> dict[str, Any] | None:
+        """Synthesize a phrase while the model is still loaded, without playing it.
+
+        Used before offloading CosyVoice: the spoken confirmation must not call
+        ``/api/tts`` afterwards, because that would load the just-offloaded model
+        straight back into VRAM.
+        """
+        record = self._create_announcement(event)
+        if record is None:
+            return None
+        async with self._announcement_lock:
+            await self._prepare_announcement(record)
+        if not record.get("audio_file"):
+            return None
+        return record
+
+    def play_prepared_announcement(self, record: dict[str, Any] | None) -> None:
+        """Play an already synthesized announcement on the local system speaker."""
+        if record is None or not record.get("audio_file"):
+            return
+        task = asyncio.create_task(
+            self._play_prepared_announcement(record),
+            name=f"announce-{record['id']}",
+        )
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _play_prepared_announcement(self, record: dict[str, Any]) -> bool:
+        return await self._play_record_locally(record)
+
     def emit_event(self, event: str) -> dict[str, Any] | None:
         """Create a phrase record without starting playback (used by tests/tools)."""
         record = self._create_announcement(event)
@@ -659,6 +689,9 @@ class PipelineManager:
             record["output"] = "browser"
             record["delivered"] = False
             return False
+        return await self._play_record_locally(record)
+
+    async def _play_record_locally(self, record: dict[str, Any]) -> bool:
         path = self._audio_path(str(record["audio_file"]))
         try:
             await asyncio.to_thread(play_wav_file, path, wait=True)

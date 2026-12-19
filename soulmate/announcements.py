@@ -17,6 +17,16 @@ EVENT_DEFS: tuple[dict[str, Any], ...] = (
         "label": "退出服务",
         "detail": "收到退出请求后、进程退出前播放",
     },
+    {
+        "key": "tts_offload",
+        "label": "释放显存",
+        "detail": "通过 SoulMate 的显存搬运开关把 CosyVoice 模型从显存换出到内存时播放",
+    },
+    {
+        "key": "tts_load",
+        "label": "加载显存",
+        "detail": "通过 SoulMate 的显存搬运开关把 CosyVoice 模型从内存搬回显存时播放",
+    },
 )
 
 EVENT_KEYS: frozenset[str] = frozenset(item["key"] for item in EVENT_DEFS)

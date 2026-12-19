@@ -87,7 +87,7 @@ sequenceDiagram
 
 - **加载与规范化**：`SettingsStore` 首次启动写入默认配置；已有文件经 `normalize_config()` 校验，加载时四个 role 之外的模块键会被忽略，`PUT` 更新时未知角色键则被拒绝；未知选项键被忽略，缺失字段使用默认值或当前值。每个 kind 的选项类型由 `OptionField` 声明并逐一校验：`text`/`textarea`、`boolean`（接受 true/false 等字符串）、`number`（范围与整数转换）、`select`、`list`（逗号/换行或数组）。非 `manual` 的 base URL 必须为 http/https；管线参数范围在 `DEFAULT_PIPELINE` 中固定（`retain_runs` 1–1000、`max_audio_mb` 1–200、`max_text_chars` 100–20000）。
 - **唤醒词词表**：`wake_words` 是配置顶层列表（最多 50 个、每个不超过 64 字符；不能含 `@`/`#`/`:` 或换行），默认 `["你好小智"]`；旧的 `modules.wake.options.wake_words` 在加载或更新时迁移到顶层。`strip_wake_prefix()` 使用这份词表，而不是适配器选项。`app.py` 的 `/api/wake-words/sync` 调用 `keywords.sync_kws_keywords()`：校验本地 KWS 项目的 `scripts/build-keywords.ps1` 与 `config/`，把词表写成 `config/keywords_raw.txt` 的 `词语 @标签` 行，以子进程运行 `build-keywords.ps1` 生成 `config/keywords.txt`；任一步失败都会把两个文件恢复为原内容。生成成功后 `PipelineManager._restart_local_kws_service()` 用 `launcher.find_kws_processes(port)` 找出属于该端口/命令行的 `kws.server` 进程（含可能残留的重复进程），用 `stop_local_processes()` 结束它们，再通过项目启动脚本重新拉起 KWS，并用 `/health` 等待就绪。**不能只调用 KWS 的 `/api/kernel/restart`**：它复用已缓存的 `WakeWordDetector`，不会重读 `keywords.txt`。服务未运行、重启后立即退出或 30 秒内未就绪时，文件仍保持更新，响应会带 `warning`。
-- **条件语句**：`event_phrases` 是配置顶层列表（最多 100 条；每条含 `event`、`text`、`enabled`）。`announcements.py` 中的 `EVENT_DEFS` 目前只定义 `service_start`、`service_stop` 两个固定条件；`event` 必须在集合内，`text` 非空且不超过 500 字符。`PUT /api/config` 对提交的整张表严格校验并替换；加载旧配置时，已移除条件的条目会被静默丢弃，避免旧数据触发配置损坏备份；`GET /api/config` 另外返回 `event_options` 供面板按条件分组渲染，每组内部自行新增/删除语句。
+- **条件语句**：`event_phrases` 是配置顶层列表（最多 100 条；每条含 `event`、`text`、`enabled`）。`announcements.py` 中的 `EVENT_DEFS` 定义 `service_start`、`service_stop`、`tts_offload`、`tts_load` 四个固定条件；`event` 必须在集合内，`text` 非空且不超过 500 字符。`PUT /api/config` 对提交的整张表严格校验并替换；加载旧配置时，已移除条件的条目会被静默丢弃，避免旧数据触发配置损坏备份；`GET /api/config` 另外返回 `event_options` 供面板按条件分组渲染，每组内部自行新增/删除语句。
 - **模块更新**：`_apply_module()` 在 kind 变化时按新 kind 重建默认选项并保留旧 `api_key`，在 kind 不变时以当前选项为底覆盖提交值；`api_key` 留空表示不变，`clear_api_key: true` 才清空。地址去掉尾斜杠。
 - **本地启动配置**：`_apply_module()` 同样合并校验 `launch`；没有 `launch` 的旧配置在加载时从 `base_url` 推导 `host`/`port` 并补全。`project_path` / `runtime_path` 只做字符串规范化，实际存在性和可启动性在启动时校验；`host` 必须是 IP 或主机名，`port` 为 1–65535。修改 `launch` 不会停止已启动的模块进程。
 - **写入**：配置先写 `config.json.tmp` 再原子替换，并尝试 `chmod 600`；解析失败时把旧文件改名为 `config.broken-<时间戳>.json`，再用默认配置继续启动。
@@ -133,9 +133,11 @@ sequenceDiagram
 
 ## 条件播报（固定操作事件）
 
-`PipelineManager.trigger_event(event)` 只在两个固定操作点调用：`app.py` 的 lifespan 在启动完成时发出 `service_start`；退出由 `__main__.py` 的 `SoulMateServer.shutdown()` 在 Uvicorn 关闭客户端连接**之前**调用 `announce_service_stop()` 发出 `service_stop`（lifespan 结束时再做一次幂等兜底，供不经该服务器类的其他宿主使用）。有匹配且启用的配置条目时，随机选一条生成内存中的 announcement 记录。
+`PipelineManager.trigger_event(event)` 在固定操作点调用：`app.py` 的 lifespan 在启动完成时发出 `service_start`；退出由 `__main__.py` 的 `SoulMateServer.shutdown()` 在 Uvicorn 关闭客户端连接**之前**调用 `announce_service_stop()` 发出 `service_stop`（lifespan 结束时再做一次幂等兜底，供不经该服务器类的其他宿主使用）；`POST /api/modules/tts/actions` 在 `load` 动作成功且 `changed` 不为 `false` 时发出 `tts_load`。有匹配且启用的配置条目时，随机选一条生成内存中的 announcement 记录。
 
-播报默认走**系统级播放**：`trigger_event()` 为启动事件创建一个后台任务，`announce_service_stop()` 则同步等待，二者都通过 `_play_announcement_locally()` 在 `_announcement_lock` 下调用当前 TTS 适配器（超时 15 秒）合成并把 WAV 写到 `data/audio/announce-<id>.wav`，再通过 `playback.play_wav_file()` 在运行 SoulMate 的主机上播放（Windows 用 `winsound`，其它平台用 `aplay`/`paplay`/`afplay`/`ffplay`）。退出播报会等待本机播放结束，再继续关闭流程。启动播报不需要页面在线，也不受浏览器自动播放策略影响。
+`tts_offload` 在 `offload` 动作前由 `app.py` 检查当前模型确实在显存后调用 `PipelineManager.prepare_event_announcement()` 只合成不播放；动作成功且 `changed` 不为 `false` 时再用 `play_prepared_announcement()` 播放已缓存的 WAV。因此释放显存的播报不会通过 `/api/tts` 把模型重新加载回显存。自动换出（空闲或全屏游戏保护）不经过这条动作路径，不触发该条件。
+
+播报默认走**系统级播放**：`trigger_event()` 为启动等事件创建一个后台任务，`announce_service_stop()` 则同步等待，`play_prepared_announcement()` 直接播放已经合成的 WAV；它们都通过 `_play_record_locally()`/`_play_announcement_locally()` 在 `_announcement_lock` 下调用当前 TTS 适配器（超时 15 秒）合成并把 WAV 写到 `data/audio/announce-<id>.wav`，再通过 `playback.play_wav_file()` 在运行 SoulMate 的主机上播放（Windows 用 `winsound`，其它平台用 `aplay`/`paplay`/`afplay`/`ffplay`）。退出播报会等待本机播放结束，再继续关闭流程。启动播报不需要页面在线，也不受浏览器自动播放策略影响。
 
 如果 TTS 合成失败或本机播放失败，记录会从 `output=local` 回退为 `output=browser`、标记为未交付，之后由浏览器每秒轮询 `GET /api/announcements` 领取；接口对未交付记录惰性合成（失败按递增间隔重试，最长 120 秒/10 次），成功后返回 `audio_url` 与文本；`GET /api/announcements/{id}/audio` 返回音频，`POST /api/announcements/{id}/ack` 由页面取到音频并尝试播放后确认，退出流程在浏览器回退时会再等待最多 6 秒确认。`POST /api/announcements/preview` 直接用当前 TTS 合成试听并在页面播放，不进入队列。所有 announcement 只存在内存，最多保留 100 条，服务启动时清理遗留的 `announce-*.wav`。
 

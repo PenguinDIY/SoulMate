@@ -99,6 +99,22 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Unknown module: {role}")
         return manager.adapter(role)
 
+    async def prepare_offload_announcement(adapter) -> dict[str, Any] | None:
+        """Synthesize the offload phrase while the TTS model is still on the GPU."""
+        try:
+            health = await adapter.health()
+            offload = (
+                health.info.get("offload")
+                if health.ok and isinstance(health.info, dict)
+                else None
+            )
+            if not isinstance(offload, dict) or not offload.get("loaded"):
+                return None
+            return await manager.prepare_event_announcement("tts_offload")
+        except Exception:  # noqa: BLE001 - a phrase must never block the move
+            logger.exception("Could not prepare the TTS offload announcement")
+            return None
+
     @app.get("/api/health")
     async def health():
         return {"ok": True, "name": "SoulMate", "version": __version__}
@@ -198,12 +214,27 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=400, detail="Current adapter does not support remote actions."
             )
+        action = str(payload.get("action") or "")
+        prepared = None
+        if role == "tts" and action == "offload":
+            # The phrase has to be synthesized before the model leaves the GPU;
+            # otherwise /api/tts would load it straight back in.
+            prepared = await prepare_offload_announcement(adapter)
         try:
             result = await remote_action(payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except AdapterError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if role == "tts" and action in ("offload", "load"):
+            changed = True
+            if isinstance(result, dict):
+                changed = result.get("changed", True) is not False
+            if changed:
+                if action == "offload":
+                    manager.play_prepared_announcement(prepared)
+                else:
+                    manager.trigger_event("tts_load")
         return {"remote": result}
 
     @app.post("/api/modules/{role}/launch")

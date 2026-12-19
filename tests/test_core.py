@@ -193,6 +193,53 @@ class FakeTTS(FakeAdapter):
         return TTSResult(audio=self.audio)
 
 
+class FakeOffloadTTS(FakeTTS):
+    """CosyVoice double with VRAM-offload state and remote actions."""
+
+    def __init__(self):
+        super().__init__()
+        self.loaded = True
+        self.text_states = []
+        self.actions = []
+
+    async def health(self):
+        return HealthResult(
+            True,
+            "ready",
+            "",
+            {
+                "offload": {
+                    "state": "loaded" if self.loaded else "offloaded",
+                    "loaded": self.loaded,
+                    "paused": False,
+                    "active_requests": 0,
+                }
+            },
+            1.0,
+        )
+
+    async def synth(self, text):
+        self.text_states.append((text, self.loaded))
+        if not self.loaded:
+            # CosyVoice loads the model on demand for any TTS request.
+            self.loaded = True
+        return await super().synth(text)
+
+    async def remote_action(self, payload):
+        action = str(payload.get("action") or "")
+        self.actions.append(action)
+        changed = False
+        if action == "offload" and self.loaded:
+            self.loaded = False
+            changed = True
+        elif action == "load" and not self.loaded:
+            self.loaded = True
+            changed = True
+        elif action not in ("offload", "load"):
+            raise ValueError("Unsupported CosyVoice action")
+        return {"ok": True, "changed": changed, "action": action}
+
+
 class FakeWake(FakeAdapter):
     role = "wake"
     kind = "kws"
@@ -341,12 +388,16 @@ def test_event_phrase_config_validation(tmp_path):
             "event_phrases": [
                 {"event": "service_start", "text": " 你好 ", "enabled": False},
                 {"event": "service_stop", "text": "下次见"},
+                {"event": "tts_offload", "text": "显存已释放"},
+                {"event": "tts_load", "text": "显存已恢复"},
             ]
         }
     )
     assert updated["event_phrases"] == [
         {"event": "service_start", "text": "你好", "enabled": False},
         {"event": "service_stop", "text": "下次见", "enabled": True},
+        {"event": "tts_offload", "text": "显存已释放", "enabled": True},
+        {"event": "tts_load", "text": "显存已恢复", "enabled": True},
     ]
 
     # Older configs may contain events that were removed; they are dropped on load.
@@ -593,6 +644,8 @@ def test_metadata_health_and_remote_endpoints(tmp_path):
         assert {item["key"] for item in config["event_options"]} == {
             "service_start",
             "service_stop",
+            "tts_offload",
+            "tts_load",
         }
 
         status = client.get("/api/status").json()
@@ -822,6 +875,55 @@ def test_announcements_fall_back_to_browser_when_local_playback_fails(
         assert audio.status_code == 200 and audio.content.startswith(b"RIFF")
         assert client.post(f"/api/announcements/{started['id']}/ack").status_code == 200
         assert tts.texts == ["欢迎回来"]
+
+
+def test_tts_offload_and_load_event_phrases(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update(
+        {
+            "event_phrases": [
+                {"event": "tts_offload", "text": "显存已释放"},
+                {"event": "tts_load", "text": "显存已恢复"},
+            ]
+        }
+    )
+    tts = FakeOffloadTTS()
+    played = []
+    monkeypatch.setattr(
+        pipeline_module,
+        "play_wav_file",
+        lambda path, wait=True: played.append(Path(path)),
+    )
+    app = make_app(store, {"tts": tts})
+    with TestClient(app) as client:
+        response = client.post("/api/modules/tts/actions", json={"action": "offload"})
+        assert response.status_code == 200, response.text
+        assert response.json()["remote"]["changed"] is True
+        assert tts.loaded is False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and len(played) < 1:
+            time.sleep(0.02)
+        assert len(played) == 1
+        # The offload phrase must be synthesized while the model is still loaded;
+        # playing it must not trigger another TTS request after the move.
+        assert tts.text_states == [("显存已释放", True)]
+        assert tts.texts == ["显存已释放"]
+
+        response = client.post("/api/modules/tts/actions", json={"action": "load"})
+        assert response.status_code == 200, response.text
+        assert tts.loaded is True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and len(played) < 2:
+            time.sleep(0.02)
+        assert len(played) == 2
+        assert tts.text_states == [("显存已释放", True), ("显存已恢复", True)]
+
+        # Repeating a no-op action must not play the phrase a second time.
+        response = client.post("/api/modules/tts/actions", json={"action": "load"})
+        assert response.status_code == 200
+        assert response.json()["remote"]["changed"] is False
+        time.sleep(0.05)
+        assert tts.texts == ["显存已释放", "显存已恢复"]
 
 
 def test_input_validation(tmp_path):
