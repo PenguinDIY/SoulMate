@@ -363,12 +363,19 @@
     }
   }
 
+  function playbackBadges(run) {
+    const badges = [];
+    if (run.audio_output === 'system') badges.push('<span class="tiny-badge">系统播放</span>');
+    if (run.tts_streaming) badges.push('<span class="tiny-badge">流式合成</span>');
+    return badges.join('');
+  }
+
   function runSummaryHtml(run) {
     const transcript = run.transcript || (run.input && run.input.text) || run.transcript_raw || '';
     const reply = run.reply || run.partial_reply || '';
     const title = transcript ? transcript.slice(0, 38) : '等待转写…';
     const replyHtml = reply ? `<div class="run-body"><div class="message-box reply"><span class="message-label">SoulMate</span><div class="reply-text">${lines(reply.slice(0, 180))}</div></div></div>` : '';
-    return `<div class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc(title)}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span></div>${replyHtml}</div>`;
+    return `<div class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc(title)}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span>${playbackBadges(run)}</div>${replyHtml}</div>`;
   }
 
 function pipelineHtml() {
@@ -420,7 +427,7 @@ function pipelineHtml() {
     if (transcript || !isTerminal(run.status)) body.push(`<div class="message-box prompt"><span class="message-label">${run.origin === 'panel_text' ? '输入' : '识别'}</span><div class="transcript-text">${transcript ? lines(transcript) : '等待转写…'}</div></div>`);
     if (reply || !isTerminal(run.status)) body.push(`<div class="message-box reply"><span class="message-label">SoulMate</span><div class="reply-text${run.reply ? '' : ' partial'}">${reply ? lines(reply) : '等待回复…'}</div></div>`);
     if (run.error) body.push(`<div class="run-error">${esc(run.error)}</div>`);
-    return `<article class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc((transcript || '等待输入').slice(0, 44))}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span>${run.model ? `<span class="tiny-badge">${esc(run.model)}</span>` : ''}</div>${stageHtml(run, true)}${body.join('')}${audio}</article>`;
+    return `<article class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc((transcript || '等待输入').slice(0, 44))}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span>${run.model ? `<span class="tiny-badge">${esc(run.model)}</span>` : ''}${playbackBadges(run)}</div>${stageHtml(run, true)}${body.join('')}${audio}</article>`;
   }
 
   async function loadAudio(el, url) {
@@ -822,6 +829,8 @@ function renderModuleTabs() {
         <div class="field"><span class="field-label">最大音频 (MB)</span><input type="number" name="max_audio_mb" min="1" max="200" value="${esc(p.max_audio_mb)}"></div>
         <div class="field"><span class="field-label">最大输入文本长度</span><input type="number" name="max_text_chars" min="100" max="20000" value="${esc(p.max_text_chars)}"></div>
         <div class="field"><label class="check-line"><input type="checkbox" name="clean_tts_text" ${p.clean_tts_text ? 'checked' : ''}><span>合成前清理 Markdown / HTML</span></label></div>
+        <div class="field"><label class="check-line"><input type="checkbox" name="tts_streaming" ${p.tts_streaming ? 'checked' : ''}><span>流式合成并立即播放</span><small>CosyVoice 边生成边输出 PCM；不支持时自动回退完整 WAV。</small></label></div>
+        <div class="field"><span class="field-label">语音播放方式</span><select name="tts_playback"><option value="system" ${p.tts_playback === 'system' ? 'selected' : ''}>系统播放器（本机扬声器，推荐）</option><option value="browser" ${p.tts_playback === 'browser' ? 'selected' : ''}>浏览器</option></select><div class="help">系统播放器不依赖浏览器在线；系统播放失败时才回退到浏览器，并在运行记录里保留完整 WAV。</div></div>
         <div class="field is-full"><button class="btn btn-primary" type="submit">保存管线偏好</button></div>
       </form>`;
   }
@@ -1069,6 +1078,7 @@ function renderStudioRecent() {
 
   async function maybeAutoplay(run) {
     if (!run || run.status !== 'succeeded' || !run.output_audio_url) return;
+    if (run.audio_output === 'system') return;
     if (state.view !== 'studio') return;
     if (!$('#autoplay-toggle').checked) return;
     if (state.autoplayed.has(run.id)) return;
@@ -1585,6 +1595,8 @@ async function onSubmit(event) {
         max_audio_mb: Number(form.elements.max_audio_mb.value),
         max_text_chars: Number(form.elements.max_text_chars.value),
         clean_tts_text: form.elements.clean_tts_text.checked,
+        tts_streaming: form.elements.tts_streaming.checked,
+        tts_playback: form.elements.tts_playback.value,
       };
       try {
         const data = await request('/api/config', { method: 'PUT', body: { pipeline: payload } });

@@ -18,13 +18,13 @@ SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒�
        → [剥离开头唤醒词]
        → Animus（7788：对话、人格、长期记忆，SSE）
        → [清理 Markdown/表情（可选）]
-       → CosyVoice（50000：已保存音色合成 WAV）
+       → CosyVoice（50000：已保存音色流式 PCM / WAV 合成）
        → 回复文本 + 音频
 ```
 
 KWS 监听器会自动拿到通过校验的录音；面板也可以上传音频或直接输入文本。音频入口从 ASR 开始，文本入口直接从 Animus 开始，两者随后都进入 CosyVoice。四个服务各用独立进程；SoulMate 负责路由、阶段编排、配置和记录，服务故障会被归属到具体阶段。同一时刻只有一轮运行经过 ASR → Animus → CosyVoice，由运行锁串行化（见 [docs/architecture.md](docs/architecture.md)）。
 
-浏览器播放音频可能受自动播放策略限制：面板的“自动播放回复”可靠工作的前提是用户已与页面发生过交互。第一次使用时点击页面或手动播放一次。
+默认情况下回复音频由**运行 SoulMate 的主机系统扬声器**播放（流式 PCM，边合成边播放），不需要浏览器在线，也不受浏览器自动播放策略限制。浏览器仅用于展示记录、手动回放，以及系统播放失败时的回退：此时面板的“浏览器自动播放（备用）”开关才起作用，且可靠工作仍需用户先与页面交互一次。
 
 ## 模块与适配器
 
@@ -136,7 +136,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 ## 面板导览
 
 - **总览**：四个模块的在线/离线/加载中/已停用状态、KWS 监听器状态、运行数量汇总与最近运行；顶部状态持续轮询。侧栏“退出服务”可在确认后关闭 SoulMate 进程（会先播放退出条件语句）。
-- **语音实验**：麦克风录音、上传音频、输入文字；勾选“自动播放回复”控制是否自动播放合成音频。运行中显示各阶段和流式回复，最近一次结果保留在页面上。
+- **语音实验**：麦克风录音、上传音频、输入文字；回复音频默认由主机系统扬声器流式播放，“浏览器自动播放（备用）”开关只控制系统播放失败或 `tts_playback=browser` 时的浏览器回退播放。运行中显示各阶段和流式回复，最近一次结果保留在页面上。
 - **模块管理**：分页配置四个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。侧边栏提供**显存搬运**切换开关，可直接把 CosyVoice 合成模型在显存和内存之间搬运；CosyVoice 页的远端卡片显示对应状态。唤醒页还提供独立的**唤醒词词表**编辑器，并可把词表同步到本地 KWS 项目（写入 `config/keywords_raw.txt`、运行 `scripts/build-keywords.ps1`，并**完整重启 KWS 服务进程**让新关键词生效）。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程；页面顶部提供“一键启动”和“一键关闭”来批量处理四个本地模块。保存后立即热切换。
 - **条件语句**：目前固定为“启动服务”“退出服务”“释放显存”“加载显存”四个条件，每个条件下可以独立新增、删除多条要播放的语句；触发时随机选择一条，通过已配置的 TTS 合成后**由运行 SoulMate 的主机系统音频直接播放**，不依赖浏览器自动播放权限；只有本机播放失败时才回退到页面播放。
 - **运行记录**：查看每次运行的来源、状态、输入、转写、流式与最终回复、各阶段耗时和错误；可播放输出音频、回看输入音频。若启用了令牌，可通过侧栏“访问令牌”重新输入（保存在浏览器 `localStorage`）。
@@ -169,7 +169,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 ### CosyVoice（语音合成）
 
-使用前必须先在 **CosyVoice 自身 WebUI 保存至少一个音色**；SoulMate 不提供创建音色的接口。选项：`voice`（已保存音色名；留空则自动使用 `/api/voices` 返回的第一个音色，没有保存音色时 TTS 阶段失败并提示先保存）、`speed`（默认 `1.0`，`0.5`–`2.0`）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。`cosyvoice` 请求 `POST /api/tts`，发送 `text`、`spk`、`speed`、`format: "wav"`、`stream: false`，并校验响应以 RIFF 开头；健康检查/音色列表使用 `/api/health`、`/api/voices`。也可选 `openai_tts`：额外有 `model` 选项，使用 `/audio/speech`，同样要求 WAV。
+使用前必须先在 **CosyVoice 自身 WebUI 保存至少一个音色**；SoulMate 不提供创建音色的接口。选项：`voice`（已保存音色名；留空则自动使用 `/api/voices` 返回的第一个音色，没有保存音色时 TTS 阶段失败并提示先保存）、`speed`（默认 `1.0`，`0.5`–`2.0`）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。健康检查/音色列表使用 `/api/health`、`/api/voices`。
+
+- **流式 + 系统播放（默认）**：`tts_playback=system` 且 `tts_streaming=true` 时，`cosyvoice` 请求 `POST /api/tts`，发送 `stream: true`、`format: "pcm"`；适配器读取 `X-Sample-Rate` 响应头，把每个 PCM 分块立即送入主机系统播放器，同时累积为最终的 `<run>.output.wav` 供页面回放。Windows 使用系统 `waveOut` API 直接流式播放，不依赖浏览器或额外播放器；Linux/macOS 依次尝试 `ffplay`、`mpv`、`aplay` 读取 stdin。系统播放失败时才回退到浏览器，并在运行记录里保留完整 WAV 与 `playback_error`。
+- **非流式 / 浏览器模式**：`tts_streaming=false`、`tts_playback=browser` 或适配器没有流式接口（例如 `openai_tts`）时，回退到完整 WAV：`cosyvoice` 发送 `format: "wav"`、`stream: false`，校验 RIFF 头；系统模式会把完整 WAV 交给系统播放器，浏览器模式只依赖页面自动播放/手动回放。`openai_tts` 额外有 `model` 选项，使用 `/audio/speech`，要求 WAV。
+- 流式请求中途失败时会先尝试回退到完整合成；如果已经送出了一部分系统播放，可能会从头再播一遍。仅当系统播放确实成功时运行记录标记 `audio_output=system`，页面自动播放会跳过，避免重复出声。
 
 若管线的 `clean_tts_text` 开启，合成前会移除代码块、HTML、URL、Markdown 图片/链接语法、强调符号和 emoji；原始回复仍原样写入运行记录。
 
@@ -183,6 +187,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 | `clean_tts_text` | `true` | 布尔 | 合成前清理 Markdown、HTML、URL 和 emoji |
 | `max_audio_mb` | `30` | 1–200 | 单次上传或 KWS 录音大小上限 |
 | `max_text_chars` | `8000` | 100–20000 | 文本输入字符上限 |
+| `tts_streaming` | `true` | 布尔 | 在系统播放模式下向支持流式的 TTS 适配器请求 PCM 分块并边收边播；不支持或关闭时回退完整 WAV |
+| `tts_playback` | `system` | `system` / `browser` | `system` 使用主机系统播放器，失败时回退浏览器；`browser` 只依赖页面播放/回放 |
 
 ### 条件语句（服务与显存搬运播报）
 
@@ -305,7 +311,7 @@ data/
 | 转写仍带唤醒词 | `wake_words` 与 KWS 唤醒词是否一致；录音是否包含唤醒词；转写是否以该词开头 | 对齐词表并执行“同步并重启 KWS”；必要时让 KWS 录音包含唤醒词；同音错字不会被去掉 |
 | 改了词表 KWS 还在用旧唤醒词 | 是否只点了“重启内核”；KWS `/api/state` 的 `wake_words` 是否仍是旧值 | 内核重启不会重载关键词检测器；请用“同步并重启 KWS”或手动完整重启 KWS 服务进程 |
 | 条件语句不播放 | 本机是否有可用音频输出；日志/接口是否提示本机播放失败；TTS 是否可用 | 检查系统默认播放设备和音量；本机失败时页面顶部会回退显示“条件播报”，点击任意位置或“重播” |
-| 回复音频不自动播放 | “自动播放回复”开关和浏览器自动播放权限 | 勾选开关并与页面交互一次；仍被拦截时点击音频播放 |
+| 回复音频不自动播放 | `tts_playback` 是否为 `browser`；运行记录里的 `audio_output` / `playback_error`；“浏览器自动播放（备用）”开关和浏览器自动播放权限 | 默认 `system` 由主机系统播放器播放，无需浏览器；系统播放失败时会回退浏览器，勾选备用开关并与页面交互一次；仍被拦截时点击音频播放 |
 | 模块 loading/offline | 各服务健康地址、模型是否加载、`base_url` | 等模型加载完；核对下游日志和端口；SoulMate 本身无需重启 |
 | 改端口/地址不生效或冲突 | 是否改的是面板 `base_url`；8787 或下游端口是否被占用 | `.env` 四个 URL 只作首次配置；换 SoulMate 端口用 `--port`，换下游地址在面板改 |
 | 401 或保存失败 | 令牌是否正确保存；返回的错误；是否有运行在进行 | 用侧栏“访问令牌”重输，改 `.env` 后重启；400 多为地址/数值校验，保存需等待当前运行的串行锁 |

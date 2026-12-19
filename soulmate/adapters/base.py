@@ -98,6 +98,15 @@ class TTSResult:
     content_type: str = "audio/wav"
 
 
+@dataclass(slots=True)
+class TTSChunk:
+    """One raw PCM chunk yielded by a streaming TTS adapter."""
+
+    audio: bytes
+    sample_rate: int = 24000
+    content_type: str = "audio/pcm"
+
+
 class BaseAdapter:
     """Base class for stateless HTTP service adapters."""
 

@@ -112,3 +112,18 @@ def wav_duration(data: bytes) -> float | None:
             return reader.getnframes() / float(rate)
     except Exception:  # noqa: BLE001 - callers treat this as optional metadata
         return None
+
+
+def wav_from_pcm(
+    pcm: bytes, sample_rate: int, *, channels: int = 1, sample_width: int = 2
+) -> bytes:
+    """Wrap raw PCM_S16LE bytes into a complete WAV container."""
+    if sample_rate <= 0:
+        raise ValueError("sample_rate must be positive")
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setnchannels(max(1, int(channels)))
+        writer.setsampwidth(max(1, int(sample_width)))
+        writer.setframerate(int(sample_rate))
+        writer.writeframes(bytes(pcm))
+    return buffer.getvalue()

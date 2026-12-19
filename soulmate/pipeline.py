@@ -15,10 +15,16 @@ from uuid import uuid4
 
 from .adapters import ROLE_ORDER, create_adapter
 from .adapters.base import BaseAdapter, _short
-from .audio import audio_extension, clean_for_speech, strip_wake_prefix, wav_duration
+from .audio import (
+    audio_extension,
+    clean_for_speech,
+    strip_wake_prefix,
+    wav_duration,
+    wav_from_pcm,
+)
 from .config import SettingsStore
 from .keywords import sync_kws_keywords
-from .playback import play_wav_file
+from .playback import open_stream_player, play_wav_file
 from .launcher import (
     LaunchError,
     find_kws_processes,
@@ -1058,6 +1064,97 @@ class PipelineManager:
         finally:
             self._prune_runs()
 
+    async def _stream_tts(
+        self, adapter: BaseAdapter, speech_text: str
+    ) -> tuple[bytes, int, bool, str]:
+        """Consume a streaming TTS response and play PCM on the system speaker.
+
+        Returns (pcm, sample_rate, played_locally, playback_error). The complete
+        stream is always accumulated so the caller can still save a WAV for
+        browser fallback/replay when local playback is unavailable.
+        """
+        pcm = bytearray()
+        sample_rate = 0
+        pending = b""
+        player = None
+        playback_error = ""
+        block = 2  # PCM_S16LE mono
+        stream = adapter.synth_stream(speech_text)
+        close_stream = getattr(stream, "aclose", None)
+        try:
+            async for chunk in stream:
+                if isinstance(chunk, (bytes, bytearray)):
+                    audio = bytes(chunk)
+                    chunk_rate = 0
+                else:
+                    raw = _result_field(chunk, "audio", b"")
+                    audio = bytes(raw) if isinstance(raw, (bytes, bytearray)) else b""
+                    try:
+                        chunk_rate = int(_result_field(chunk, "sample_rate", 0) or 0)
+                    except (TypeError, ValueError):
+                        chunk_rate = 0
+                if not audio:
+                    continue
+                pcm.extend(audio)
+                if not sample_rate:
+                    sample_rate = chunk_rate or 24000
+                if player is None and not playback_error:
+                    try:
+                        player = open_stream_player(sample_rate)
+                    except Exception as exc:  # noqa: BLE001
+                        playback_error = _error_text(exc)
+                        logger.warning("System streaming playback unavailable: %s", exc)
+                if player is not None:
+                    pending += audio
+                    usable = len(pending) - len(pending) % block
+                    if usable:
+                        try:
+                            player.write(pending[:usable])
+                        except Exception as exc:  # noqa: BLE001
+                            playback_error = _error_text(exc)
+                            logger.warning("System streaming playback failed: %s", exc)
+                            try:
+                                player.abort()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            player = None
+                            pending = b""
+                        else:
+                            pending = pending[usable:]
+        except Exception:
+            if player is not None:
+                try:
+                    player.abort()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        finally:
+            if callable(close_stream):
+                try:
+                    await close_stream()
+                except Exception:  # noqa: BLE001
+                    pass
+        if not pcm:
+            raise ValueError("TTS stream produced no audio")
+        usable = len(pcm) - len(pcm) % block
+        data = bytes(pcm[:usable])
+        played = False
+        if player is not None:
+            duration = len(data) / float(max(1, sample_rate * block))
+            try:
+                played = await asyncio.to_thread(player.finish, max(5.0, duration + 10.0))
+            except Exception as exc:  # noqa: BLE001
+                playback_error = _error_text(exc)
+                played = False
+            if not played:
+                try:
+                    await asyncio.to_thread(player.abort)
+                except Exception:  # noqa: BLE001
+                    pass
+                if not playback_error:
+                    playback_error = "系统播放器未能正常结束"
+        return data, sample_rate, played, playback_error
+
     async def _execute_inner(self, run: dict[str, Any]) -> None:
         run["status"] = "running"
         run["started_at"] = _now()
@@ -1129,25 +1226,69 @@ class PipelineManager:
         if not modules["tts"].get("enabled"):
             raise _StageFailure("tts", "TTS module is disabled")
         pipeline = self._config["pipeline"]
+        playback_mode = str(pipeline.get("tts_playback") or "system").strip().lower()
         speech_text = clean_for_speech(reply) if pipeline.get("clean_tts_text") else reply
         if not speech_text:
             speech_text = reply
         run["reply_for_speech"] = speech_text
-        try:
-            result = await adapters["tts"].synth(speech_text)
-        except Exception as exc:  # noqa: BLE001
-            raise _StageFailure("tts", _error_text(exc)) from exc
-        audio = _result_field(result, "audio", b"")
-        if not isinstance(audio, (bytes, bytearray)) or not audio:
-            raise _StageFailure("tts", "TTS returned empty audio")
+        tts_adapter = adapters["tts"]
+        stream_method = getattr(tts_adapter, "synth_stream", None)
+        audio = b""
+        stream_used = False
+        played_system = False
+        playback_error = ""
+        if (
+            playback_mode == "system"
+            and bool(pipeline.get("tts_streaming", True))
+            and callable(stream_method)
+        ):
+            try:
+                pcm, sample_rate, played_system, playback_error = await self._stream_tts(
+                    tts_adapter, speech_text
+                )
+                audio = wav_from_pcm(pcm, sample_rate)
+                stream_used = True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Streaming TTS failed, falling back to full synthesis: %s", exc
+                )
+                audio = b""
+                stream_used = False
+                played_system = False
+                playback_error = ""
+        if not audio:
+            try:
+                result = await tts_adapter.synth(speech_text)
+            except Exception as exc:  # noqa: BLE001
+                raise _StageFailure("tts", _error_text(exc)) from exc
+            audio = _result_field(result, "audio", b"")
+            if not isinstance(audio, (bytes, bytearray)) or not audio:
+                raise _StageFailure("tts", "TTS returned empty audio")
+            audio = bytes(audio)
         output_file = f"{run['id']}.output.wav"
+        output_path = self._audio_path(output_file)
         try:
-            self._audio_path(output_file).write_bytes(bytes(audio))
+            output_path.write_bytes(bytes(audio))
         except OSError as exc:
             raise _StageFailure("tts", _error_text(exc)) from exc
         run["output_file"] = output_file
         run["output_audio_url"] = f"/api/runs/{run['id']}/audio"
-        self._finish_stage(run, "tts", "WAV")
+        if playback_mode == "system" and not stream_used:
+            try:
+                await asyncio.to_thread(play_wav_file, output_path, wait=True)
+                played_system = True
+            except Exception as exc:  # noqa: BLE001
+                played_system = False
+                playback_error = _error_text(exc)
+                logger.warning("System audio playback failed: %s", exc)
+        run["audio_output"] = "system" if played_system else "browser"
+        if playback_error:
+            run["playback_error"] = playback_error
+        else:
+            run.pop("playback_error", None)
+        if stream_used:
+            run["tts_streaming"] = True
+        self._finish_stage(run, "tts", "PCM stream" if stream_used else "WAV")
         run["status"] = "succeeded"
         run["error"] = None
         run["finished_at"] = _now()

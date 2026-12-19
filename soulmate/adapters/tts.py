@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, AsyncIterator
 
-from .base import AdapterError, BaseAdapter, HealthResult, OptionField, TTSResult, _short
+import httpx
+
+from .base import (
+    AdapterError,
+    BaseAdapter,
+    HealthResult,
+    OptionField,
+    TTSChunk,
+    TTSResult,
+    _response_detail,
+    _short,
+)
 
 
 def _fields(voice: str) -> list[OptionField]:
@@ -77,26 +88,75 @@ class CosyVoiceAdapter(BaseAdapter):
                 result.append(item)
         return result
 
-    async def synth(self, text: str) -> TTSResult:
+    async def _resolve_voice(self) -> str:
         voice = str(self.options.get("voice") or "").strip()
         if not voice:
             available = await self.voices()
             if not available:
                 raise AdapterError("CosyVoice has no saved voice. Save one in the CosyVoice WebUI first.")
             voice = available[0]
-        payload = {
+        return voice
+
+    def _tts_payload(self, text: str, voice: str, *, stream: bool, fmt: str) -> dict[str, Any]:
+        return {
             "text": text,
             "spk": voice,
             "speed": float(self.options.get("speed") or 1.0),
-            "format": "wav",
-            "stream": False,
+            "format": fmt,
+            "stream": stream,
         }
+
+    async def synth(self, text: str) -> TTSResult:
+        voice = await self._resolve_voice()
+        payload = self._tts_payload(text, voice, stream=False, fmt="wav")
         response = await self._request(
             "POST", "/api/tts", json=payload, timeout=self._timeout(180.0)
         )
         content_type = response.headers.get("content-type", "audio/wav").split(";")[0]
         _ensure_wav(response.content, content_type)
         return TTSResult(audio=response.content, content_type="audio/wav")
+
+    async def synth_stream(self, text: str) -> AsyncIterator[TTSChunk]:
+        """Yield raw PCM chunks from `/api/tts` with `stream: true`."""
+        voice = await self._resolve_voice()
+        payload = self._tts_payload(text, voice, stream=True, fmt="pcm")
+        url = self._url("/api/tts")
+        emitted = False
+        try:
+            async with self.client().stream(
+                "POST",
+                url,
+                headers=self._headers(
+                    {"Content-Type": "application/json", "Accept": "audio/L16"}
+                ),
+                json=payload,
+                timeout=self._timeout(180.0),
+            ) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    raise AdapterError(
+                        f"Service returned {response.status_code}: {_response_detail(response)}"
+                    )
+                try:
+                    sample_rate = int(response.headers.get("x-sample-rate") or 24000)
+                except (TypeError, ValueError):
+                    sample_rate = 24000
+                async for chunk in response.aiter_bytes():
+                    if chunk:
+                        emitted = True
+                        yield TTSChunk(audio=chunk, sample_rate=sample_rate)
+            if not emitted:
+                raise AdapterError("TTS stream ended without audio")
+        except httpx.TimeoutException as exc:
+            raise AdapterError(f"TTS stream timed out: {url}") from exc
+        except httpx.ConnectError as exc:
+            raise AdapterError(
+                f"Cannot connect to {self.base_url}: {_short(str(exc))}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise AdapterError(
+                f"TTS stream request failed: {type(exc).__name__}: {_short(str(exc))}"
+            ) from exc
 
     async def remote_state(self) -> dict[str, Any]:
         health = await self.health()

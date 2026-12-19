@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import sys
 import time
@@ -11,12 +12,14 @@ import wave
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from soulmate.adapters.base import ASRResult, AdapterError, HealthResult, LLMResult, TTSResult
+from soulmate.adapters.base import ASRResult, AdapterError, HealthResult, LLMResult, TTSChunk, TTSResult
 from soulmate.adapters.tts import CosyVoiceAdapter
 from soulmate.adapters.wake import ManualWakeAdapter, PollResult, WakeRecording
+from soulmate.playback import PlaybackError
 from soulmate.app import create_app
 from soulmate.audio import audio_extension, clean_for_speech, strip_wake_prefix, wav_duration
 from soulmate.config import (
@@ -41,6 +44,7 @@ ROLES = ("wake", "asr", "llm", "tts")
 
 @pytest.fixture(autouse=True)
 def clean_soulmate_env(monkeypatch):
+    monkeypatch.setattr(pipeline_module, "play_wav_file", lambda *args, **kwargs: None)
     for name in (
         "SOULMATE_ACCESS_TOKEN",
         "SOULMATE_KWS_URL",
@@ -240,6 +244,42 @@ class FakeOffloadTTS(FakeTTS):
         return {"ok": True, "changed": changed, "action": action}
 
 
+class FakeStreamingTTS(FakeTTS):
+    def __init__(self, chunks=None, stream_error=None):
+        super().__init__()
+        self.chunks = chunks or [b"\x00\x00" * 1200, b"\x00\x00" * 1200]
+        self.stream_error = stream_error
+        self.streamed = False
+
+    async def synth_stream(self, text):
+        self.streamed = True
+        self.texts.append(text)
+        for index, chunk in enumerate(self.chunks):
+            yield TTSChunk(audio=chunk, sample_rate=24000)
+            if self.stream_error is not None and index == len(self.chunks) - 1:
+                raise self.stream_error
+
+
+class FakeStreamPlayer:
+    def __init__(self, sample_rate, channels=1, sample_width=2):
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self.sample_width = sample_width
+        self.chunks = []
+        self.finished = False
+        self.aborted = False
+
+    def write(self, data):
+        self.chunks.append(bytes(data))
+
+    def finish(self, timeout=None):
+        self.finished = True
+        return True
+
+    def abort(self):
+        self.aborted = True
+
+
 class FakeWake(FakeAdapter):
     role = "wake"
     kind = "kws"
@@ -348,6 +388,12 @@ def test_default_and_environment_configuration(monkeypatch, tmp_path):
     assert config["modules"]["llm"]["base_url"] == "http://127.0.0.1:17788"
     assert config["pipeline"] == DEFAULT_PIPELINE
     assert (tmp_path / "data" / "config.json").is_file()
+
+    with pytest.raises(ValueError):
+        store.update({"pipeline": {"tts_playback": "speakers"}})
+    updated = store.update({"pipeline": {"tts_streaming": False, "tts_playback": "browser"}})
+    assert updated["pipeline"]["tts_streaming"] is False
+    assert updated["pipeline"]["tts_playback"] == "browser"
 
 
 def test_wake_word_lexicon_is_top_level_and_migrates_legacy_options(tmp_path):
@@ -727,6 +773,36 @@ def test_cosyvoice_offload_state_and_actions(monkeypatch):
         asyncio.run(adapter.remote_action({"action": "bogus"}))
 
 
+def test_cosyvoice_stream_yields_pcm_chunks():
+    adapter = CosyVoiceAdapter({"base_url": "http://cosy.local", "options": {"voice": "alice"}})
+    seen = {}
+
+    def handler(request):
+        seen["payload"] = json.loads(request.content.decode("utf-8"))
+        seen["path"] = request.url.path
+        return httpx.Response(
+            200,
+            headers={"content-type": "audio/L16", "x-sample-rate": "24000"},
+            content=b"\x00\x01\x02\x03",
+        )
+
+    async def collect():
+        adapter._http = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), trust_env=False
+        )
+        try:
+            return [chunk async for chunk in adapter.synth_stream("你好")]
+        finally:
+            await adapter.aclose()
+
+    chunks = asyncio.run(collect())
+    assert seen["path"] == "/api/tts"
+    assert seen["payload"]["stream"] is True
+    assert seen["payload"]["format"] == "pcm"
+    assert b"".join(chunk.audio for chunk in chunks) == b"\x00\x01\x02\x03"
+    assert all(chunk.sample_rate == 24000 for chunk in chunks)
+
+
 def test_text_pipeline_success(tmp_path):
     store = make_store(tmp_path)
     llm = FakeLLM()
@@ -763,6 +839,91 @@ def test_text_pipeline_success(tmp_path):
         assert listing["runs"][0]["id"] == queued["id"]
         assert listing["summary"]["total"] == 1
         assert listing["summary"]["succeeded"] == 1
+
+
+def test_pipeline_streams_pcm_to_system_player(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update({"pipeline": {"tts_streaming": True, "tts_playback": "system"}})
+    tts = FakeStreamingTTS()
+    players = []
+
+    def fake_open(sample_rate, channels=1, sample_width=2):
+        player = FakeStreamPlayer(sample_rate, channels, sample_width)
+        players.append(player)
+        return player
+
+    full_playback = []
+    monkeypatch.setattr(pipeline_module, "open_stream_player", fake_open)
+    monkeypatch.setattr(
+        pipeline_module,
+        "play_wav_file",
+        lambda *args, **kwargs: full_playback.append("wav"),
+    )
+    app = make_app(store, {"llm": FakeLLM(content="你好"), "tts": tts})
+    with TestClient(app) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        assert response.status_code == 200, response.text
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert run["audio_output"] == "system"
+        assert run["tts_streaming"] is True
+        assert tts.streamed is True and tts.texts == ["你好"]
+        assert full_playback == []
+        assert players and players[0].finished is True
+        assert players[0].sample_rate == 24000
+        assert b"".join(players[0].chunks) == tts.chunks[0] + tts.chunks[1]
+        audio = client.get(run["output_audio_url"])
+        assert audio.status_code == 200 and audio.content.startswith(b"RIFF")
+        with wave.open(io.BytesIO(audio.content), "rb") as reader:
+            assert reader.getframerate() == 24000
+            assert reader.getnframes() == 2400
+
+
+def test_streaming_falls_back_to_browser_without_system_player(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    tts = FakeStreamingTTS()
+
+    def unavailable(*args, **kwargs):
+        raise PlaybackError("no audio device")
+
+    monkeypatch.setattr(pipeline_module, "open_stream_player", unavailable)
+    app = make_app(store, {"llm": FakeLLM(content="你好"), "tts": tts})
+    with TestClient(app) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert run["tts_streaming"] is True
+        assert run["audio_output"] == "browser"
+        assert run["playback_error"] == "no audio device"
+        assert tts.streamed is True
+        audio = client.get(run["output_audio_url"])
+        assert audio.status_code == 200 and audio.content.startswith(b"RIFF")
+
+
+def test_streaming_failure_falls_back_to_full_synthesis(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update({"pipeline": {"tts_streaming": True, "tts_playback": "system"}})
+    tts = FakeStreamingTTS(stream_error=AdapterError("stream broke"))
+    players = []
+
+    def fake_open(sample_rate, channels=1, sample_width=2):
+        player = FakeStreamPlayer(sample_rate, channels, sample_width)
+        players.append(player)
+        return player
+
+    monkeypatch.setattr(pipeline_module, "open_stream_player", fake_open)
+    app = make_app(store, {"llm": FakeLLM(content="你好"), "tts": tts})
+    with TestClient(app) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert "tts_streaming" not in run
+        assert run["audio_output"] == "system"
+        assert tts.streamed is True
+        assert tts.texts == ["你好", "你好"]
+        assert players and players[0].aborted is True
+        audio = client.get(run["output_audio_url"])
+        assert audio.status_code == 200 and audio.content.startswith(b"RIFF")
 
 
 def test_audio_pipeline_strips_wake_word(tmp_path):

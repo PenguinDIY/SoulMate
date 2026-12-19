@@ -10,9 +10,9 @@ SoulMate 是四个独立服务之间的**编排层**：KWS、ASR、Animus、Cosy
 | KWS | `http://127.0.0.1:50020` | 唤醒词、声纹注册与校验、保存录音、事件日志 `/api/events`、录音 `/api/recordings/{id}/audio` |
 | ASR | `http://127.0.0.1:50010` | 本地语音转写，兼容 OpenAI 转写端点 |
 | Animus | `http://127.0.0.1:7788` | 流式对话、Provider/模型、人格、会话与长期记忆 |
-| CosyVoice | `http://127.0.0.1:50000` | 已保存音色的 WAV 合成，音色列表 `/api/voices` |
+| CosyVoice | `http://127.0.0.1:50000` | 已保存音色的流式 PCM / WAV 合成，音色列表 `/api/voices` |
 
-SoulMate 进程内主要有六块：`app.py`（FastAPI 与鉴权）、`SettingsStore`（配置）、`PipelineManager`（适配器、运行、监听、条件播报与存储）、`launcher.py`（本地模块启动命令与独立进程拉起）、`keywords.py`（把唤醒词词表同步成 KWS 关键词文件）和 `playback.py`（系统级 WAV 播放）。HTTP 请求处理与后台运行共用同一个事件循环。所有下游调用由 `httpx.AsyncClient` 发出，适配器显式设置 `trust_env=False`，本地服务流量不经过系统代理。
+SoulMate 进程内主要有六块：`app.py`（FastAPI 与鉴权）、`SettingsStore`（配置）、`PipelineManager`（适配器、运行、监听、条件播报与存储）、`launcher.py`（本地模块启动命令与独立进程拉起）、`keywords.py`（把唤醒词词表同步成 KWS 关键词文件）和 `playback.py`（系统级 WAV 播放与流式 PCM 播放）。HTTP 请求处理与后台运行共用同一个事件循环。所有下游调用由 `httpx.AsyncClient` 发出，适配器显式设置 `trust_env=False`，本地服务流量不经过系统代理。
 
 ## 请求生命周期
 
@@ -62,7 +62,7 @@ sequenceDiagram
 | `wake` | 监听器调用 `baseline_cursor()`、`poll(cursor)` | 返回 `PollResult(cursor, recordings, errors)`；`supports_watch` 为真才会启动监听；KWS 另有 `remote_state`/`remote_update`/`remote_action` |
 | `asr` | `transcribe(audio, filename, content_type)` | 返回 `ASRResult`；本地 kind 用 `/v1/audio/transcriptions`，`openai_asr` 用 `/audio/transcriptions` |
 | `llm` | `chat(message, *, on_delta=None)` | 返回 `LLMResult`；Animus 通过 SSE 解析 `meta`/`delta`/`reasoning`/`done`/`error`/`state`/`memory`，`on_delta` 累积流式回复；`openai_llm` 非流式 |
-| `tts` | `synth(text)` | 返回 `TTSResult(audio, content_type)`；CosyVoice 在未指定音色时先调用 `/api/voices` 取第一个，并校验 WAV 的 RIFF 头 |
+| `tts` | `synth(text)` | 返回 `TTSResult(audio, content_type)`；CosyVoice 在未指定音色时先调用 `/api/voices` 取第一个，并校验 WAV 的 RIFF 头；可选实现 `synth_stream(text)` 异步逐块产出 `TTSChunk(audio, sample_rate)`（CosyVoice 用 `/api/tts` 的 `stream: true` / `format: "pcm"`） |
 
 `wake.KWSWakeAdapter` 的 `remote_update()` 只接受 `speaker_threshold`、`wake_threshold`、`auto_transcribe`；`remote_action()` 支持 `restart`、`enable`、`disable`。Animus 的 `remote_state()` 汇总 `/api/providers`、`/api/personas`、`/api/persona`、`/api/sessions`；动作包括 `switch_persona`、`set_default_model`、`reset_latest_session`。CosyVoice 的 `remote_state()` 返回音色列表与 `/api/health` 中的 `offload` 状态，`remote_action()` 支持 `offload`、`load`（`load` 可带 `force`），分别转发到 CosyVoice 的 `POST /api/offload`、`POST /api/load`。`manual` 唤醒仅有健康检查，不实现轮询。
 
@@ -145,6 +145,7 @@ sequenceDiagram
 
 - 运行创建后状态为 `queued`，获取 `_run_lock` 后进入 `running`；每个阶段按 `input` → `asr` → `llm` → `tts` 推进，阶段状态为 `pending`、`running`、`done`、`failed` 或 `skipped`。文本输入的 ASR 为 `skipped`。失败会中止后续阶段，失败被归属到当时阶段（`_StageFailure`）；流式产生的 `partial_reply` 和已产生的文本/音频仍留在运行中。
 - 全局锁保证同一时刻只有一个运行执行，即使请求或 KWS 事件同时到达也只是排队。这是单用户本地应用的简化设计，也意味着 TTS 合成慢时会阻塞下一轮。
+- TTS 阶段默认使用系统播放：当 `tts_playback=system`、`tts_streaming=true` 且适配器实现 `synth_stream()` 时，`PipelineManager._stream_tts()` 消费原始 PCM 分块，通过 `playback.open_stream_player()` 边收边播（Windows 用 `waveOut`；其它平台依次尝试 `ffplay`/`mpv`/`aplay` 的 stdin 输入），同时累积全部分块并由 `wav_from_pcm()` 写出最终 WAV。系统播放成功时 `run["audio_output"]="system"` 且 `run["tts_streaming"]=true`，前端不再自动播放，仅保留页面手动回放；播放器不可用/失败时 `audio_output="browser"` 并记录 `playback_error`，由浏览器回退。`tts_streaming=false`、`tts_playback=browser` 或适配器不支持流式时走 `synth()` 完整 WAV；系统模式在 WAV 落盘后交给 `play_wav_file()` 播放。流式合成中途出错时会中止播放器并回退为完整合成。
 - 所有运行和阶段转换都通过 `_save_run()` 原子写入 `data/runs/<id>.json`。启动加载时会扫描运行文件，把遗留的 `queued`/`running` 改判为 `failed`（“服务在运行完成前重启”）。取消任务也按同样方式标记失败。
 - 输入音频写入 `data/audio/<id>.input.<ext>`（扩展名由文件名或 content-type 确定，支持 WAV/MP3/M4A/WebM/OGG/FLAC 等）；合成结果固定写为 `<id>.output.wav`。`public_run()` 去掉内部 `input.file` 和 `output_file`，API 用 `input` / `output_audio_url` 暴露受控读取入口。ASR 转写后的唤醒词剥离读取配置顶层 `wake_words`，不再读取 `wake.options.wake_words`。
 - 裁剪按 `retain_runs` 进行：优先删除最旧的终态（`succeeded`/`failed`）运行及其 JSON 和音频；没有终态可删时停止。裁剪发生在启动、每次运行结束和热切换配置后。`summary()` 按总运行、活动运行、成功、失败统计。
@@ -160,7 +161,7 @@ sequenceDiagram
 ## 新增一个适配器
 
 1. 在对应的 `adapters/<role>.py` 定义 `BaseAdapter` 子类，声明 `role`、`kind`、`label`、`description`、`default_base_url`、`supports_remote`（唤醒还要 `supports_watch`）。`option_fields()` 返回的 `OptionField` 同时驱动配置默认值、校验和面板表单。
-2. 实现该角色在管线中的方法（`transcribe`、`chat`、`synth`，或 `baseline_cursor`/`poll`），以及不会抛异常的 `health()`（通常用 `self._get_json()` 探测，再用 `self._health()` 构造结果）；需要远端面板时实现 `remote_state()`，需要动作/设置时实现 `remote_action()`/`remote_update()`。下游错误统一转换为 `AdapterError`，HTTP 细节优先复用 `self._request()`、`self._get_json()`、`self._get_bytes()` 和 `self._timeout()`。
+2. 实现该角色在管线中的方法（`transcribe`、`chat`、`synth`，或 `baseline_cursor`/`poll`），以及不会抛异常的 `health()`（通常用 `self._get_json()` 探测，再用 `self._health()` 构造结果）；TTS 适配器可选实现 `synth_stream()` 以支持系统流式播放；需要远端面板时实现 `remote_state()`，需要动作/设置时实现 `remote_action()`/`remote_update()`。下游错误统一转换为 `AdapterError`，HTTP 细节优先复用 `self._request()`、`self._get_json()`、`self._get_bytes()` 和 `self._timeout()`。
 3. 在 `adapters/__init__.py` 的 `KINDS[role][kind]` 中注册类，并添加用假适配器替换 `manager._adapters` 的单元测试；`/api/adapters` 和配置校验会立即识别新类。更新 `ROLE_META` 只影响默认 kind，对新 kind 非必需；新角色的增加还需要扩展管线阶段与 UI，不在本节的范围内。
 
 下面的 TTS 扩展示例把接口改为 `/api/synthesize`，并新增 speaker 选项：
@@ -204,4 +205,4 @@ class PiperTTSAdapter(BaseAdapter):
 
 ## 已知边界
 
-运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 以完整 WAV 返回而非流式播放；配置热应用前先把新配置写入磁盘；本地项目可单模块或一键拉起，也可按配置端口和命令行特征关闭进程，但没有常驻监控、自动重启或跨主机进程管理，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。条件播报只保存在进程内存中；主路径依赖运行 SoulMate 的主机有可用音频输出，缺失时回退到页面轮询与浏览器自动播放权限；唤醒词同步依赖本地 KWS 项目文件和 PowerShell 生成脚本，不管理 KWS 的其它关键词格式（增强分数、单关键词阈值）。完整重启 KWS 服务会按端口和 `kws.server` 命令行匹配进程，非本机地址或无法确认进程时只写文件并给出提示，不会贸然结束其它服务。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。
+运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 流式播放依赖主机系统音频输出：Windows 使用 `waveOut` 流式 PCM，其它平台需要 `ffplay`/`mpv`/`aplay` 之一，缺失或没有音频设备时回退浏览器；流式中途失败会回退完整合成，可能从头重播已播出的部分；`tts_playback=browser` 仍使用完整 WAV 而非浏览器内流式播放。配置热应用前先把新配置写入磁盘；本地项目可单模块或一键拉起，也可按配置端口和命令行特征关闭进程，但没有常驻监控、自动重启或跨主机进程管理，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。条件播报只保存在进程内存中；主路径依赖运行 SoulMate 的主机有可用音频输出，缺失时回退到页面轮询与浏览器自动播放权限；唤醒词同步依赖本地 KWS 项目文件和 PowerShell 生成脚本，不管理 KWS 的其它关键词格式（增强分数、单关键词阈值）。完整重启 KWS 服务会按端口和 `kws.server` 命令行匹配进程，非本机地址或无法确认进程时只写文件并给出提示，不会贸然结束其它服务。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。

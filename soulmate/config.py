@@ -29,6 +29,8 @@ DEFAULT_PIPELINE = {
     "clean_tts_text": True,
     "max_audio_mb": 30,
     "max_text_chars": 8000,
+    "tts_streaming": True,
+    "tts_playback": "system",
 }
 DEFAULT_WAKE_WORDS = ["你好小智"]
 _ANNOUNCEMENT_LIMIT = 100
@@ -225,6 +227,13 @@ def _normalize_pipeline(raw: Any, base: dict[str, Any] | None = None) -> dict[st
         result["max_audio_mb"] = _as_int(raw["max_audio_mb"], "max_audio_mb", 1, 200)
     if "max_text_chars" in raw:
         result["max_text_chars"] = _as_int(raw["max_text_chars"], "max_text_chars", 100, 20000)
+    if "tts_streaming" in raw:
+        result["tts_streaming"] = _as_bool(raw["tts_streaming"], "tts_streaming")
+    if "tts_playback" in raw:
+        playback = str(raw["tts_playback"] or "").strip().lower()
+        if playback not in ("system", "browser"):
+            raise ValueError("tts_playback must be 'system' or 'browser'")
+        result["tts_playback"] = playback
     return result
 
 
