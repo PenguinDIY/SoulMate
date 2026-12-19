@@ -53,6 +53,10 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await manager.start()
+        try:
+            await manager.auto_launch_local_modules()
+        except Exception:  # noqa: BLE001 - startup must continue
+            logger.exception("Could not auto-launch local modules")
         manager.trigger_event("service_start")
         try:
             yield
@@ -289,6 +293,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             "modules": await manager.module_health(),
             "watcher": manager.watcher_status(),
             "summary": manager.summary(),
+            "auto_launch": manager.auto_launch_status(),
         }
 
     @app.post("/api/pipeline/audio")

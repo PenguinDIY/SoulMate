@@ -31,6 +31,7 @@ DEFAULT_PIPELINE = {
     "max_text_chars": 8000,
     "tts_streaming": True,
     "tts_playback": "system",
+    "auto_launch_modules": True,
 }
 DEFAULT_WAKE_WORDS = ["你好小智"]
 _ANNOUNCEMENT_LIMIT = 100
@@ -234,6 +235,10 @@ def _normalize_pipeline(raw: Any, base: dict[str, Any] | None = None) -> dict[st
         if playback not in ("system", "browser"):
             raise ValueError("tts_playback must be 'system' or 'browser'")
         result["tts_playback"] = playback
+    if "auto_launch_modules" in raw:
+        result["auto_launch_modules"] = _as_bool(
+            raw["auto_launch_modules"], "auto_launch_modules"
+        )
     return result
 
 

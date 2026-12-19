@@ -391,9 +391,18 @@ def test_default_and_environment_configuration(monkeypatch, tmp_path):
 
     with pytest.raises(ValueError):
         store.update({"pipeline": {"tts_playback": "speakers"}})
-    updated = store.update({"pipeline": {"tts_streaming": False, "tts_playback": "browser"}})
+    updated = store.update(
+        {
+            "pipeline": {
+                "tts_streaming": False,
+                "tts_playback": "browser",
+                "auto_launch_modules": False,
+            }
+        }
+    )
     assert updated["pipeline"]["tts_streaming"] is False
     assert updated["pipeline"]["tts_playback"] == "browser"
+    assert updated["pipeline"]["auto_launch_modules"] is False
 
 
 def test_wake_word_lexicon_is_top_level_and_migrates_legacy_options(tmp_path):
@@ -1333,6 +1342,104 @@ def test_bulk_module_start_and_stop_endpoints(tmp_path, monkeypatch):
         data = stopped_response.json()
         assert data["ok"] is True
         assert stopped == list(ROLES)
+
+
+def test_auto_launch_starts_only_missing_local_modules(tmp_path, monkeypatch):
+    store = make_store(tmp_path, wake_kind="kws", wake_enabled=True)
+    kws = tmp_path / "KWS"
+    asr = tmp_path / "ASR"
+    kws.mkdir()
+    asr.mkdir()
+    store.update(
+        {
+            "modules": {
+                "wake": {
+                    "kind": "kws",
+                    "enabled": True,
+                    "launch": {
+                        "project_path": str(kws),
+                        "host": "0.0.0.0",
+                        "port": 50020,
+                    },
+                },
+                "asr": {
+                    "kind": "asr",
+                    "enabled": True,
+                    "launch": {
+                        "project_path": str(asr),
+                        "host": "127.0.0.1",
+                        "port": 50010,
+                    },
+                },
+            }
+        }
+    )
+    app = make_app(store)
+    manager = app.state.manager
+    checks = []
+    launched = []
+
+    def fake_tcp(host, port, timeout=0.4):
+        checks.append((host, port))
+        return port == 50020
+
+    def fake_launch(role):
+        launched.append(role)
+        return {"role": role, "state": "running", "pid": 4242, "exit_code": None}
+
+    monkeypatch.setattr(pipeline_module, "_tcp_listening", fake_tcp)
+    monkeypatch.setattr(manager, "launch_local_module", fake_launch)
+
+    results = asyncio.run(manager.auto_launch_local_modules())
+    by_role = {item["role"]: item for item in results}
+    assert checks == [("127.0.0.1", 50020), ("127.0.0.1", 50010)]
+    assert launched == ["asr"]
+    assert by_role["wake"]["state"] == "already_running"
+    assert by_role["wake"]["skipped"] is True
+    assert by_role["asr"]["state"] == "launched"
+    assert by_role["asr"]["ok"] is True
+    assert by_role["asr"]["launch"]["pid"] == 4242
+    assert by_role["llm"]["skipped"] is True
+    assert by_role["tts"]["skipped"] is True
+    assert manager.auto_launch_status() == results
+
+
+def test_startup_runs_auto_launch_when_enabled(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    app = make_app(store)
+    manager = app.state.manager
+    called = []
+
+    async def fake_auto_launch():
+        called.append(True)
+        return []
+
+    monkeypatch.setattr(manager, "auto_launch_local_modules", fake_auto_launch)
+    with TestClient(app) as client:
+        assert client.get("/api/status").json()["auto_launch"] == []
+    assert called == [True]
+
+
+def test_auto_launch_can_be_disabled(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update({"pipeline": {"auto_launch_modules": False}})
+    app = make_app(store)
+    manager = app.state.manager
+    launched = []
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "_tcp_listening",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not probe")),
+    )
+    monkeypatch.setattr(
+        manager,
+        "launch_local_module",
+        lambda role: launched.append(role) or {"state": "running"},
+    )
+    assert asyncio.run(manager.auto_launch_local_modules()) == []
+    assert launched == []
+    assert manager.auto_launch_status() == []
 
 
 def test_shutdown_endpoint_uses_the_host_callback(tmp_path, monkeypatch):

@@ -7,6 +7,7 @@ import copy
 import json
 import logging
 import random
+import socket
 import time
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +47,28 @@ _ANNOUNCEMENT_RETENTION = 100
 
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+_LOCAL_MODULE_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"})
+
+
+def _connect_host(host: str) -> str:
+    text = str(host or "").strip()
+    if text in ("", "0.0.0.0"):
+        return "127.0.0.1"
+    if text == "::":
+        return "::1"
+    if text.lower() == "localhost":
+        return "127.0.0.1"
+    return text
+
+
+def _tcp_listening(host: str, port: int, timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection((_connect_host(host), int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _stage(key: str, status: str = "pending", detail: str = "") -> dict[str, Any]:
@@ -106,6 +129,7 @@ class PipelineManager:
         self._announcement_next_id = 1
         self._announcement_lock = asyncio.Lock()
         self._service_stop_emitted = False
+        self._auto_launch_results: list[dict[str, Any]] = []
         self._load_runs()
         for stale in self.audio_dir.glob("announce-*.wav"):
             stale.unlink(missing_ok=True)
@@ -472,6 +496,137 @@ class PipelineManager:
                 }
             )
         return results
+
+    async def auto_launch_local_modules(self) -> list[dict[str, Any]]:
+        """Launch enabled local modules that are not listening yet.
+
+        Called once during SoulMate startup. Port detection is a cheap local TCP
+        probe; a listening port is treated as already running and never spawned
+        twice. Disabled, unsupported, unconfigured or non-local modules are
+        skipped.
+        """
+        if not self._config.get("pipeline", {}).get("auto_launch_modules", True):
+            self._auto_launch_results = []
+            return []
+        results: list[dict[str, Any]] = []
+        for role in ROLE_ORDER:
+            module = self._config["modules"][role]
+            if not module.get("enabled"):
+                results.append(
+                    {
+                        "role": role,
+                        "ok": True,
+                        "skipped": True,
+                        "state": "skipped",
+                        "message": "模块未启用",
+                    }
+                )
+                continue
+            spec = launch_spec(role, str(module.get("kind") or ""))
+            if spec is None:
+                results.append(
+                    {
+                        "role": role,
+                        "ok": True,
+                        "skipped": True,
+                        "state": "skipped",
+                        "message": "当前适配器不支持本地启动",
+                    }
+                )
+                continue
+            launch = module.get("launch") or {}
+            host = str(launch.get("host") or "127.0.0.1").strip()
+            if host not in _LOCAL_MODULE_HOSTS:
+                results.append(
+                    {
+                        "role": role,
+                        "ok": True,
+                        "skipped": True,
+                        "state": "skipped",
+                        "message": "启动配置不是本机地址，跳过自动启动",
+                    }
+                )
+                continue
+            try:
+                port = int(launch.get("port") or 0)
+            except (TypeError, ValueError):
+                port = 0
+            if port < 1 or port > 65535:
+                results.append(
+                    {
+                        "role": role,
+                        "ok": False,
+                        "skipped": False,
+                        "state": "failed",
+                        "message": "启动端口配置无效",
+                    }
+                )
+                continue
+            project_path = str(launch.get("project_path") or "").strip()
+            if not project_path or not Path(project_path).expanduser().exists():
+                results.append(
+                    {
+                        "role": role,
+                        "ok": True,
+                        "skipped": True,
+                        "state": "skipped",
+                        "message": "未配置本地项目路径",
+                    }
+                )
+                continue
+            target = _connect_host(host)
+            if await asyncio.to_thread(_tcp_listening, target, port):
+                results.append(
+                    {
+                        "role": role,
+                        "ok": True,
+                        "skipped": True,
+                        "state": "already_running",
+                        "message": f"检测到 {target}:{port} 已在监听，无需启动",
+                    }
+                )
+                continue
+            try:
+                launched = await asyncio.to_thread(self.launch_local_module, role)
+            except LaunchError as exc:
+                results.append(
+                    {
+                        "role": role,
+                        "ok": False,
+                        "skipped": False,
+                        "state": "failed",
+                        "message": str(exc),
+                    }
+                )
+                continue
+            running = launched.get("state") == "running"
+            results.append(
+                {
+                    "role": role,
+                    "ok": running,
+                    "skipped": False,
+                    "state": "launched" if running else "failed",
+                    "message": (
+                        f"已自动启动 PID {launched.get('pid')}"
+                        if running
+                        else f"进程启动后立即退出（退出码 {launched.get('exit_code')}）"
+                    ),
+                    "launch": launched,
+                }
+            )
+        self._auto_launch_results = results
+        for item in results:
+            if item.get("state") in ("launched", "already_running", "failed"):
+                logger.info(
+                    "Startup auto-launch %s: %s (%s)",
+                    item["role"],
+                    item.get("state"),
+                    item.get("message"),
+                )
+        return results
+
+    def auto_launch_status(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._auto_launch_results)
 
     async def stop_all_local_modules(self) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
