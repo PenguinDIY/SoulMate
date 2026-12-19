@@ -177,7 +177,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 若管线的 `clean_tts_text` 开启，合成前会移除代码块、HTML、URL、Markdown 图片/链接语法、强调符号和 emoji；原始回复仍原样写入运行记录。
 
-带显存换出管理的 CosyVoice（`penguindiy/local` 分支）会在 SoulMate 侧边栏显示一个**显存搬运**切换开关：当前在显存时点击会释放到内存，当前在内存时点击会加载回显存；开关文字会显示当前状态（显存/内存、合成中、游戏保护中、加载中/释放中等），加载或释放过程中、游戏全屏保护期间会自动禁用。通过 `POST /api/modules/tts/actions`（`{"action": "offload" | "load"}`）转发到 CosyVoice 的 `POST /api/offload` / `POST /api/load`；`GET /api/modules/tts/remote` 的 `offload` 字段与 `/api/health` 的状态一致，并在「模块管理 → 合成」的远端卡片显示当前显存状态、空闲时间/换出阈值、活动请求数、PyTorch 显存占用等信息。CosyVoice 自身仍会在空闲时自动换出、游戏全屏时暂停加载；退出游戏后开关会恢复可用。旧版 CosyVoice 没有这些接口或当前不是 CosyVoice 适配器时，开关会保持禁用并显示原因，不影响语音合成。
+带显存换出管理的 CosyVoice（`penguindiy/local` 分支）会在 SoulMate 侧边栏显示一个**显存搬运**切换开关：当前在显存时点击会释放到内存，当前在内存时点击会加载回显存；开关文字会显示当前状态（显存/内存、合成中、游戏保护中、加载中/释放中等），加载或释放过程中、游戏全屏保护期间会自动禁用。通过 `POST /api/modules/tts/actions`（`{"action": "offload" | "load"}`）转发到 CosyVoice 的 `POST /api/offload` / `POST /api/load`；`GET /api/modules/tts/remote` 的 `offload` 字段与 `/api/health` 的状态一致，并在「模块管理 → 合成」的远端卡片显示当前显存状态、空闲时间/换出阈值、活动请求数、PyTorch 显存占用等信息。CosyVoice 的空闲自动换出默认关闭（可在其启动参数中启用），游戏全屏时仍会暂停加载；退出游戏后开关会恢复可用。旧版 CosyVoice 没有这些接口或当前不是 CosyVoice 适配器时，开关会保持禁用并显示原因，不影响语音合成。
 
 ### 管线参数
 
@@ -202,7 +202,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 | 释放显存（`tts_offload`） | 通过侧边栏开关或 `POST /api/modules/tts/actions` 把 CosyVoice 从显存换出到内存并实际发生搬运时 |
 | 加载显存（`tts_load`） | 通过同一个入口把 CosyVoice 从内存搬回显存并实际发生搬运时 |
 
-显存搬运播报的合成顺序经过特别处理：**释放显存**的语句会在换出前先用仍在显存里的模型合成好，等换出动作完成后直接播放 WAV；否则播报请求 `/api/tts` 又会把刚换出的模型加载回显存。**加载显存**的语句在换入完成后合成播放。`POST /api/modules/tts/actions` 返回 `changed: false`（例如模型已经在目标状态）时不会重复播报。CosyVoice 自身后台的空闲自动换出、全屏游戏保护换出不触发这里的条件（它们无法在换出后合成语句而不重新加载模型）；这类自动换出不会覆盖/删除你配置的手动搬运语句。
+显存搬运播报的合成顺序经过特别处理：**释放显存**的语句会在换出前先用仍在显存里的模型合成好，等换出动作完成后直接播放 WAV；否则播报请求 `/api/tts` 又会把刚换出的模型加载回显存。**加载显存**的语句在换入完成后合成播放。`POST /api/modules/tts/actions` 返回 `changed: false`（例如模型已经在目标状态）时不会重复播报。CosyVoice 自身后台的空闲自动换出（若已启用）、全屏游戏保护换出不触发这里的条件（它们无法在换出后合成语句而不重新加载模型）；这类自动换出不会覆盖/删除你配置的手动搬运语句。
 
 每个条件下可以独立新增或删除多条启用语句，触发时随机选一条；保存时整表替换并立即生效（不需要重启）。页面按条件分组显示，每组内部的“新增语句”“删除”只影响该条件。所有条目保存在 `data/config.json` 的 `event_phrases` 中，字段为 `event`、`text`（最多 500 字符）和 `enabled`；旧配置中其它已移除条件的条目会在加载时自动丢弃。
 
