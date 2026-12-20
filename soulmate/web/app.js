@@ -370,6 +370,10 @@
     if (run.audio_output === 'system') badges.push('<span class="tiny-badge">系统播放</span>');
     if (run.audio_output === 'avatar') badges.push('<span class="tiny-badge">Avatar 播放</span>');
     if (run.tts_streaming) badges.push('<span class="tiny-badge">流式合成</span>');
+    if (run.tts_segmented) {
+      const count = Number(run.tts_segments);
+      badges.push(count > 1 ? `<span class="tiny-badge">分句合成 ${count} 段</span>` : '<span class="tiny-badge">分句合成</span>');
+    }
     if (run.avatar_active) badges.push('<span class="tiny-badge">虚拟形象</span>');
     if (run.avatar && Array.isArray(run.avatar.actions) && run.avatar.actions.length) {
       const names = run.avatar.actions
@@ -882,7 +886,7 @@ function renderModuleTabs() {
         <div class="field"><span class="field-label">最大音频 (MB)</span><input type="number" name="max_audio_mb" min="1" max="200" value="${esc(p.max_audio_mb)}"></div>
         <div class="field"><span class="field-label">最大输入文本长度</span><input type="number" name="max_text_chars" min="100" max="20000" value="${esc(p.max_text_chars)}"></div>
         <div class="field"><label class="check-line"><input type="checkbox" name="clean_tts_text" ${p.clean_tts_text ? 'checked' : ''}><span>合成前清理 Markdown / HTML</span></label></div>
-        <div class="field"><label class="check-line"><input type="checkbox" name="tts_streaming" ${p.tts_streaming ? 'checked' : ''}><span>流式合成并立即播放</span><small>CosyVoice 边生成边输出 PCM；不支持时自动回退完整 WAV。</small></label></div>
+        <div class="field"><label class="check-line"><input type="checkbox" name="tts_streaming" ${p.tts_streaming ? 'checked' : ''}><span>流式合成并立即播放</span><small>CosyVoice 边生成边输出 PCM；Avatar 渲染页就绪时改为分句合成，首句完成即播放；不支持时自动回退完整 WAV。</small></label></div>
         <div class="field"><span class="field-label">语音播放方式</span><select name="tts_playback"><option value="system" ${p.tts_playback === 'system' ? 'selected' : ''}>系统播放器（本机扬声器，推荐）</option><option value="browser" ${p.tts_playback === 'browser' ? 'selected' : ''}>浏览器</option></select><div class="help">系统播放器不依赖浏览器在线；系统播放失败时才回退到浏览器，并在运行记录里保留完整 WAV。</div></div>
         <div class="field is-full"><label class="check-line"><input type="checkbox" name="auto_launch_modules" ${p.auto_launch_modules ? 'checked' : ''}><span>启动 SoulMate 时自动拉起未运行的本地模块</span><small>只处理已启用、支持本地启动且配置了项目路径的模块；端口已在监听时不会重复启动。</small></label></div>
         <div class="field is-full"><button class="btn btn-primary" type="submit">保存管线偏好</button></div>

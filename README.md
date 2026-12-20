@@ -25,7 +25,7 @@ SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒�
 
 KWS 监听器会自动拿到通过校验的录音；面板也可以上传音频或直接输入文本。音频入口从 ASR 开始，文本入口直接从 Animus 开始，两者随后都进入 CosyVoice。五个服务各用独立进程；SoulMate 负责路由、阶段编排、配置和记录，服务故障会被归属到具体阶段。同一时刻只有一轮运行经过 ASR → Animus → CosyVoice，由运行锁串行化（见 [docs/architecture.md](docs/architecture.md)）。Avatar 不在语音链路的关键路径上：它离线或 Avatar 独立渲染页没打开时，回复语音仍按主机/浏览器方式播放。
 
-默认情况下回复音频由**运行 SoulMate 的主机系统扬声器**播放（流式 PCM，边合成边播放），不需要浏览器在线，也不受浏览器自动播放策略限制。浏览器仅用于展示记录、手动回放，以及系统播放失败时的回退：此时面板的“浏览器自动播放（备用）”开关才起作用，且可靠工作仍需用户先与页面交互一次。启用 Avatar 且它的独立渲染页就绪时，同一段 WAV 也会下发给虚拟形象，用于口型、气泡和附带的表情/动作；`tts_playback=browser` 时改由 Avatar 页面播放。
+默认情况下回复音频由**运行 SoulMate 的主机系统扬声器**播放，不需要浏览器在线，也不受浏览器自动播放策略限制。无 Avatar 或 Avatar 不可用时，`tts_streaming=true` 走 CosyVoice 流式 PCM（边合成边播放）；启用 Avatar 且独立渲染页就绪时，回复会按句分段合成：第一段合成完就立即播放并驱动口型，后续段在上一段播放时继续合成，最后合并为完整 WAV。浏览器仅用于展示记录、手动回放，以及系统播放失败时的回退：此时面板的“浏览器自动播放（备用）”开关才起作用，且可靠工作仍需用户先与页面交互一次；`tts_playback=browser` 且 Avatar 就绪时由 Avatar 按句播放，否则走完整 WAV。
 
 ## 模块与适配器
 
@@ -140,7 +140,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 ## 面板导览
 
 - **总览**：五个模块的在线/离线/加载中/已停用状态、KWS 监听器状态、运行数量汇总与最近运行；顶部状态持续轮询。启用 Avatar 且其服务在线时，虚拟形象只在 Avatar 自己的浏览器页面（默认 `http://127.0.0.1:50030`）显示，SoulMate 面板不内嵌它；用 `--open`（`start.bat` 默认）启动时，会在打开面板的同时自动打开该独立页面。侧栏“退出服务”可在确认后关闭 SoulMate 进程（会先播放退出条件语句；如果 Avatar 独立页面已打开，则同时让它告别离场）。
-- **语音实验**：麦克风录音、上传音频、输入文字；回复音频默认由主机系统扬声器流式播放，“浏览器自动播放（备用）”开关只控制系统播放失败或 `tts_playback=browser` 时的浏览器回退播放。运行中显示各阶段和流式回复，最近一次结果保留在页面上。
+- **语音实验**：麦克风录音、上传音频、输入文字；回复音频默认由主机系统扬声器播放（无 Avatar 时流式 PCM；Avatar 就绪时按句分段，首段合成后立即出声），“浏览器自动播放（备用）”开关只控制系统播放失败或 `tts_playback=browser` 时的浏览器回退播放。运行中显示各阶段和流式回复，最近一次结果保留在页面上。
 - **模块管理**：分页配置五个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。SoulMate 启动时会自动检测并拉起未运行的本地模块（可通过 `pipeline.auto_launch_modules` 关闭）。侧边栏提供**显存搬运**切换开关，可直接把 CosyVoice 合成模型在显存和内存之间搬运；CosyVoice 页的远端卡片显示对应状态。唤醒页还提供独立的**唤醒词词表**编辑器，并可把词表同步到本地 KWS 项目（写入 `config/keywords_raw.txt`、运行 `scripts/build-keywords.ps1`，并**完整重启 KWS 服务进程**让新关键词生效）。Avatar 页的远端卡片显示模型、展示相位/可见性、客户端与就绪数，并提供“探出头 · 进入”“发送动作”和“退场”按钮；动作列表来自 Avatar 项目的 `avatar.config.json`，虚拟形象本身显示在 Avatar 的独立页面中，本面板不做内嵌。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程；页面顶部提供“一键启动”和“一键关闭”来批量处理五个本地模块。保存后立即热切换。
 - **条件语句**：目前固定为“启动服务”“退出服务”“释放显存”“加载显存”四个条件，每个条件下可以独立新增、删除多条要播放的语句；触发时随机选择一条，通过已配置的 TTS 合成后**由运行 SoulMate 的主机系统音频直接播放**，不依赖浏览器自动播放权限；只有本机播放失败时才回退到页面播放。Avatar 模块启用且其独立渲染页就绪时，“启动服务”的语句改由虚拟形象探出、进入并说出，“退出服务”的语句改由它做起告别动作、说完后走出界面；Avatar 不可用或独立页面没有打开时自动回退到主机系统播放。
 - **运行记录**：查看每次运行的来源、状态、输入、转写、流式与最终回复、各阶段耗时和错误；可播放输出音频、回看输入音频。若启用了令牌，可通过侧栏“访问令牌”重新输入（保存在浏览器 `localStorage`）。
@@ -175,9 +175,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 使用前必须先在 **CosyVoice 自身 WebUI 保存至少一个音色**；SoulMate 不提供创建音色的接口。选项：`voice`（已保存音色名；留空则自动使用 `/api/voices` 返回的第一个音色，没有保存音色时 TTS 阶段失败并提示先保存）、`speed`（默认 `1.0`，`0.5`–`2.0`）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。健康检查/音色列表使用 `/api/health`、`/api/voices`。
 
-- **流式 + 系统播放（默认）**：`tts_playback=system` 且 `tts_streaming=true` 时，`cosyvoice` 请求 `POST /api/tts`，发送 `stream: true`、`format: "pcm"`；适配器读取 `X-Sample-Rate` 响应头，把每个 PCM 分块立即送入主机系统播放器，同时累积为最终的 `<run>.output.wav` 供页面回放。Windows 使用系统 `waveOut` API 直接流式播放，不依赖浏览器或额外播放器；Linux/macOS 依次尝试 `ffplay`、`mpv`、`aplay` 读取 stdin。系统播放失败时才回退到浏览器，并在运行记录里保留完整 WAV 与 `playback_error`。
-- **非流式 / 浏览器模式**：`tts_streaming=false`、`tts_playback=browser` 或适配器没有流式接口（例如 `openai_tts`）时，回退到完整 WAV：`cosyvoice` 发送 `format: "wav"`、`stream: false`，校验 RIFF 头；系统模式会把完整 WAV 交给系统播放器，浏览器模式只依赖页面自动播放/手动回放。`openai_tts` 额外有 `model` 选项，使用 `/audio/speech`，要求 WAV。
-- 流式请求中途失败时会先尝试回退到完整合成；如果已经送出了一部分系统播放，可能会从头再播一遍。仅当系统播放确实成功时运行记录标记 `audio_output=system`，页面自动播放会跳过，避免重复出声。
+- **流式 + 系统播放（默认）**：`tts_playback=system`、`tts_streaming=true` 且没有就绪的 Avatar 渲染页时，`cosyvoice` 请求 `POST /api/tts`，发送 `stream: true`、`format: "pcm"`；适配器读取 `X-Sample-Rate` 响应头，把每个 PCM 分块立即送入主机系统播放器，同时累积为最终的 `<run>.output.wav` 供页面回放。Windows 使用系统 `waveOut` API 直接流式播放，不依赖浏览器或额外播放器；Linux/macOS 依次尝试 `ffplay`、`mpv`、`aplay` 读取 stdin。系统播放失败时才回退到浏览器，并在运行记录里保留完整 WAV 与 `playback_error`。
+- **Avatar 就绪时的分句合成**：启用 Avatar、独立渲染页就绪且 `tts_streaming=true` 时，把合成文本按句末标点切分，过长时再按逗号/冒号切分或按字符硬切（每段尽量不超过 60 字符、最多 24 段），逐段请求完整的 `format: "wav"`。第一段完成后立即由主机扬声器播放（`system`）并下发 Avatar 口型，同时后台按顺序合成后续段；每段播放完成后再进入下一段，最后把各段 PCM 合并成一份 `<run>.output.wav`。`tts_playback=browser` 时由 Avatar 逐段实际播放（非静音）。分句不会等整段回复全部合成后才出声；如果是单句短回复，仍只是一次完整 WAV 合成。
+- **非流式 / 浏览器模式**：没有 Avatar 就绪时，`tts_streaming=false`、`tts_playback=browser` 或适配器没有流式接口（例如 `openai_tts`）走完整 WAV：`cosyvoice` 发送 `format: "wav"`、`stream: false`，校验 RIFF 头；系统模式会把完整 WAV 交给系统播放器，浏览器模式只依赖页面自动播放/手动回放。Avatar 就绪时只有 `tts_streaming=false` 才回退完整 WAV（`tts_playback=browser` 仍按句播放）。`openai_tts` 额外有 `model` 选项，使用 `/audio/speech`，要求 WAV。
+- 流式请求或 Avatar 分段合成中途失败时会尝试回退到完整合成；如果已经送出了一部分系统播放，可能会从头再播一遍。仅当系统播放确实成功时运行记录标记 `audio_output=system`，页面自动播放会跳过，避免重复出声。
 
 若管线的 `clean_tts_text` 开启，合成前会移除代码块、HTML、URL、Markdown 图片/链接语法、强调符号和 emoji；原始回复仍原样写入运行记录。
 
@@ -190,8 +191,8 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 - **展示载体**：虚拟形象在 Avatar 自己的浏览器页面（默认 `http://127.0.0.1:50030`）中显示，SoulMate 面板不内嵌它。用 `--open` 启动 SoulMate 时，会等服务健康后在浏览器中自动打开这个页面（与面板一起）；页面通过 SSE 连接内核，模型加载完成后调用 `/api/ready` 声明就绪。启动条件播报会短暂等待该独立页接入（最多约 10 秒）；没有渲染页或未自动打开时，指令按 TTL 排队或过期，SoulMate 的启动/退出条件播报直接回退到主机播放。
 - **启动条件语句**：当 `avatar` 启用、至少一条 `service_start` 语句启用（因此 TTS 需要可用），并且已有独立的 Avatar 渲染页就绪时，SoulMate 合成语句后先下发 `enter`（`force: true` 重置入场状态），等浏览器确认“探出头 → 进入界面”后再把同一条语句的 WAV 与文本作为 `speak` 指令下发，由虚拟形象做口型、显示气泡并执行动作；同时主机扬声器照常播报（Avatar 侧 `muted: true`，避免重复出声）。如果 Avatar 服务不可达、还没有独立渲染页，或入场未确认，则只走主机播报。
 - **退出条件语句**：退出时若 Avatar 服务可用且其独立渲染页就绪，下发 `leave`（同一段 WAV 和文本）；Avatar 先做告别动作、说完语句，再滑出界面并置为隐藏，确认后才继续关闭 SoulMate；否则回退主机播报。没有配置 `service_stop` 语句或 Avatar 不可用时不发 `leave`。
-- **对话驱动的语音与动作**：调用 `animus` 类型 LLM 前，SoulMate 把 Avatar 的 `actions`（来自 `avatar.config.json`）和当前 TTS 音色列表作为 `avatar` 能力随 `/api/chat` 发送。Animus 回复中的 `<avatar>` 控制块会被剥离并解析为 `avatar` 指令：`speech.text` 作为 TTS 合成文本（覆盖回复文本但原始回复仍记录）、`speech.voice` 覆盖音色、`speech.speed` 夹紧到 `0.5`–`2.0`，`actions` 随 `speak` 指令下发给虚拟形象执行表情/动作。`tts_playback=system` 时主机负责出声、Avatar 静音只做口型/动作；`tts_playback=browser` 时由 Avatar 页面实际播放。走 Avatar 时不使用流式 TTS，而是完整 WAV。
-- **运行记录**：启用 Avatar 的运行会记录 `avatar_active`、`avatar`（`speech_text`/`voice`/`speed`/`actions`）与 `avatar_error`（未确认原因）；`audio_output` 为 `avatar` 时表示音频由虚拟形象播放；面板用“Avatar 播放”“虚拟形象”和动作名徽标显示。
+- **对话驱动的语音与动作**：调用 `animus` 类型 LLM 前，SoulMate 把 Avatar 的 `actions`（来自 `avatar.config.json`）和当前 TTS 音色列表作为 `avatar` 能力随 `/api/chat` 发送。Animus 回复中的 `<avatar>` 控制块会被剥离并解析为 `avatar` 指令：`speech.text` 作为 TTS 合成文本（覆盖回复文本但原始回复仍记录）、`speech.voice` 覆盖音色、`speech.speed` 夹紧到 `0.5`–`2.0`，`actions` 随 `speak` 指令下发给虚拟形象执行表情/动作。`tts_streaming=true` 时采用上面的分句合成，第一段完成即开始播放并做口型/动作；`actions` 只随第一段下发，后续段复用整段回复文本作为气泡，并在第一段播放期间继续合成。`tts_playback=system` 时主机负责出声、Avatar 静音只做口型/动作；`tts_playback=browser` 时由 Avatar 页面实际逐段播放。`tts_streaming=false` 时回退为单次完整 WAV。
+- **运行记录**：启用 Avatar 的运行会记录 `avatar_active`、`avatar`（`speech_text`/`voice`/`speed`/`actions`）与 `avatar_error`（未确认原因）；分句合成记录 `tts_segmented` 和 `tts_segments`，首段或后续分段失败并回退完整合成时记录 `tts_segment_fallback`；`audio_output` 为 `avatar` 时表示音频由虚拟形象播放。面板用“Avatar 播放”“虚拟形象”“分句合成 N 段”和动作名徽标显示。
 - **面板远端操作**：Avatar 页显示模型、展示相位/可见性、客户端与就绪数、动作列表，并提供“探出头 · 进入”“发送动作”“退场”按钮；对应 `GET /api/modules/avatar/remote` 和 `POST /api/modules/avatar/actions`（`enter`/`leave`/`stop`/`action`，`action` 需带 `name`）。
 - **本地启动**：与 Animus 相同，执行 `node src/server.js`，用环境变量 `AVATAR_HOST` / `AVATAR_PORT` 设置绑定地址；`runtime_path` 可指定 Node.js 路径。`avatar` 页的 `launch` 配置在“模块管理 → 本地启动”里填写。
 - **注意**：Avatar 的页面状态只在浏览器里；它下线、被停用或独立渲染页没有打开时，语音链路不受影响，只是没有虚拟形象展示。Avatar 的构建产物 `dist/` 已随其仓库提交，`node src/server.js` 可直接启动；若修改了 Avatar 前端源码，需要先在 Avatar 仓库执行 `pnpm build`。接口、模型和动作配置见 [Avatar README](https://github.com/PenguinDIY/Avatar#readme)。
@@ -204,7 +205,7 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 | `clean_tts_text` | `true` | 布尔 | 合成前清理 Markdown、HTML、URL 和 emoji |
 | `max_audio_mb` | `30` | 1–200 | 单次上传或 KWS 录音大小上限 |
 | `max_text_chars` | `8000` | 100–20000 | 文本输入字符上限 |
-| `tts_streaming` | `true` | 布尔 | 在系统播放模式下向支持流式的 TTS 适配器请求 PCM 分块并边收边播；不支持或关闭时回退完整 WAV |
+| `tts_streaming` | `true` | 布尔 | 无 Avatar 时向支持流式的 TTS 适配器请求 PCM 分块并边收边播；Avatar 独立渲染页就绪时改为按句分段合成，首段完成即播放/口型；关闭时回退完整 WAV |
 | `tts_playback` | `system` | `system` / `browser` | `system` 使用主机系统播放器，失败时回退浏览器；`browser` 只依赖页面播放/回放 |
 | `auto_launch_modules` | `true` | 布尔 | SoulMate 启动时自动检测并拉起已启用但未监听的本地模块（只处理配置了本机地址和项目路径的模块） |
 
@@ -324,12 +325,13 @@ data/
 
 ## 测试与实机验证
 
-- `pytest` 已包含在 `requirements.txt`，测试位于 `tests/`。在仓库根运行 `python -m pytest -q`。当前 `tests/test_core.py` 的 49 项测试全部通过（2026-12-20 本地运行），覆盖配置默认值/校验/脱敏/损坏备份、唤醒词词表迁移与校验、KWS 关键词同步与失败回滚、KWS 服务重启路径与未运行提示、条件语句校验与本机系统播报/浏览器回退、音频辅助与唤醒词剥离、HTTP API 与元数据、文本/音频管线成功路径、流式 TTS/系统播放器、输入校验、失败阶段归属、停用模块、串行执行、运行裁剪、KWS 监听器游标与录制入队、访问令牌保护、本地启动配置迁移/启动命令构建/独立进程日志/模块进程发现与停止/启动自动拉起/一键启动关闭、`/launch` 接口校验和面板退出服务回调，以及 Avatar 适配器健康与命令、启动/退出条件播报改走 Avatar 的入场与离场编排、对话 avatar 能力下发与语音/动作覆盖、本地启动的运行时环境变量、Avatar 独立页面地址判定、启动时等待自动打开的渲染页，以及无独立渲染页时启停条件播报直接回退主机扬声器。自动化测试不启动五个外部服务，也不能替代真实联调。
+- `pytest` 已包含在 `requirements.txt`，测试位于 `tests/`。在仓库根运行 `python -m pytest -q`。当前 `tests/test_core.py` 的 57 项测试全部通过（2026-12-20 本地运行），覆盖配置默认值/校验/脱敏/损坏备份、唤醒词词表迁移与校验、KWS 关键词同步与失败回滚、KWS 服务重启路径与未运行提示、条件语句校验与本机系统播报/浏览器回退、音频辅助与唤醒词剥离、HTTP API 与元数据、文本/音频管线成功路径、流式 TTS/系统播放器、输入校验、失败阶段归属、停用模块、串行执行、运行裁剪、KWS 监听器游标与录制入队、访问令牌保护、本地启动配置迁移/启动命令构建/独立进程日志/模块进程发现与停止/启动自动拉起/一键启动关闭、`/launch` 接口校验和面板退出服务回调，以及 Avatar 适配器健康与命令、启动/退出条件播报改走 Avatar 的入场与离场编排、对话 avatar 能力下发与语音/动作覆盖、本地启动的运行时环境变量、Avatar 独立页面地址判定、启动时等待自动打开的渲染页，以及无独立渲染页时启停条件播报直接回退主机扬声器；分句合成覆盖“第二段尚未合成时首段已下发并播放”、首段与后续段失败回退完整合成、Avatar 浏览模式的逐段播放、关闭流式开关时回退单次完整 WAV，以及分句规则和 WAV/PCM 解析。自动化测试不启动五个外部服务，也不能替代真实联调。
 - **2026-12-17 面板验证**：补齐并打通面板前端（此前 `app.js` 与样式尾部未装配完成），使用无头 Chrome 实际加载面板，验证了总览、语音实验、模块管理、运行记录四个视图、令牌弹窗、模块配置表单热切换与文本提交；无浏览器脚本错误。运行记录现在同时显示各阶段耗时、输出音频与输入音频回放。
 - **2026-12-18 本地启动验证**：使用隔离数据目录和一个示例 ASR 项目验证了模块管理页的本地启动区域：项目路径/绑定地址/运行时字段、修改绑定端口时自动同步 Base URL、点击“启动本地模块”后拉起独立进程并显示 PID、日志路径与日志尾部；期间无浏览器脚本错误。
 - **2026-12-16 实机验证记录**：四个真实本地服务同时启动并可用；文本输入走通 `Animus → CosyVoice`；使用 KWS 实际录制的音频走通 `KWS 录音 → ASR → Animus → CosyVoice`。相关运行均为 `succeeded`，可在面板“运行记录”或本地 `data/runs/` 查看（数据目录不入库）。
 - **2026-12-20 Avatar 实机验证**：使用隔离数据目录、真实 SoulMate 与真实 Avatar（TTS 用本地 mock，吞掉 LLM/KWS/ASR），在无头 Chrome 中通过 CDP 驱动并截图，验证了 Avatar 独立渲染页的入场/语音/离场等状态流转。随后按需求移除了 SoulMate 面板中的 Avatar iframe：面板不再内嵌虚拟形象，Avatar 仍由独立页面控制。另有 Avatar 自身的 9 项 `node --test` 和真实浏览器 Live2D 渲染回归。Animus 的 `60` 项 `node --test` 同时通过。尚未覆盖真实 LLM（Animus 返回 `<avatar>` 控制块）与真实 TTS 的整链联调。
 - **2026-12-20 启动自动打开 Avatar 页验证**：用临时端口/数据目录和记录打开地址的浏览器桩启动 SoulMate（`--open`），确认同时打开面板和 Avatar 独立页；`pytest` 新增用例覆盖“启动事件等待自动打开的渲染页接入”和“独立页未打开时回退主机”。临时实例已关闭。
+- **2026-12-20 Avatar 分句合成验证**：`pytest` 新增用例用“第二段合成被门控”的 Fake TTS 验证第二段尚未完成时首段已下发并播放；同时覆盖首段/后续段失败回退完整合成、浏览器模式逐段播放、关闭流式开关回退单次完整 WAV，以及分句规则和 WAV/PCM 解析。临时目录中的分段 WAV 在播放后清理，最终合并音频由 `/api/runs/{id}/audio` 回放。
 
 ## 故障排查
 
