@@ -1184,6 +1184,37 @@ def test_avatar_service_start_and_stop_route_through_avatar(tmp_path, monkeypatc
     assert tts.texts == ["欢迎回来", "下次见"]
 
 
+def test_avatar_startup_falls_back_without_display(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update(
+        {
+            "event_phrases": [
+                {"event": "service_start", "text": "欢迎回来"},
+                {"event": "service_stop", "text": "下次见"},
+            ]
+        }
+    )
+    tts = FakeTTS()
+    avatar = FakeAvatar(ready=False)
+    played = []
+    monkeypatch.setattr(
+        pipeline_module,
+        "play_wav_file",
+        lambda path, wait=True: played.append(Path(path)),
+    )
+    app = make_app(store, {"tts": tts, "avatar": avatar})
+    with TestClient(app) as client:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not tts.texts:
+            time.sleep(0.02)
+        assert tts.texts == ["欢迎回来"]
+        assert avatar.commands == []
+        assert client.get("/api/announcements").json()["events"] == []
+    assert avatar.commands == []
+    assert tts.texts == ["欢迎回来", "下次见"]
+    assert len(played) == 2
+
+
 def test_avatar_reply_controls_speech_and_actions(tmp_path, monkeypatch):
     store = make_store(tmp_path)
     llm = AvatarLLM(

@@ -914,6 +914,11 @@ class PipelineManager:
         if event == "service_start":
             if not await self._wait_for_avatar_service(startup=True):
                 return None
+            if not await self._avatar_display_ready():
+                # Avatar is shown only in its own browser page. Without one,
+                # fall back to the host speaker immediately instead of waiting
+                # for an enter acknowledgement that will never arrive.
+                return None
             try:
                 enter = await adapter.command(
                     {"type": "enter", "force": True},

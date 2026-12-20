@@ -52,7 +52,7 @@ sequenceDiagram
     P-->>P: 显示回复并播放
 ```
 
-文本入口在创建运行时把 ASR 阶段标为 `skipped`。KWS 录制的元数据会随输入保存，但管线仍会对音频执行自己的 ASR 阶段（KWS 的 `auto_transcribe` 不代替这一步）。提交接口不等待执行结果；前端依赖 `/api/runs` 轮询以及每个阶段写入的信息。启用 Avatar 时，上述 TTS 之后的播放与展示通过 Avatar 内核完成；Avatar 不在关键路径上，未启用、离线或没有渲染页时回退到主机/浏览器播放。
+文本入口在创建运行时把 ASR 阶段标为 `skipped`。KWS 录制的元数据会随输入保存，但管线仍会对音频执行自己的 ASR 阶段（KWS 的 `auto_transcribe` 不代替这一步）。提交接口不等待执行结果；前端依赖 `/api/runs` 轮询以及每个阶段写入的信息。启用 Avatar 且其独立渲染页就绪时，上述 TTS 之后的播放与展示通过 Avatar 内核完成；Avatar 不在关键路径上，未启用、离线或没有独立渲染页时回退到主机/浏览器播放。
 
 ## 适配器层
 
@@ -74,7 +74,7 @@ sequenceDiagram
 
 Avatar 是唯一一个不属于每轮语音请求必经阶段的角色：它在 `ROLE_ORDER` 中排在最后，只有 `avatar`/`avatar` kind，不进入 `STAGE_KEYS`（`input`/`asr`/`llm`/`tts`）。SoulMate 在三个位置使用它：
 
-- **面板覆盖层**：`web/index.html` 的 `#avatar-layer` 内含 `#avatar-frame` iframe；`app.js` 的 `syncAvatarFrame()` 在 `avatar` 启用且 `/api/status` 对应模块健康时，把 iframe 指向 `<base_url>/?embed=1` 并显示覆盖层，否则隐藏并置为 `about:blank`。Avatar 页面自身通过 SSE 连接内核，模型加载完成后调用 `/api/ready` 声明就绪；没有渲染页时指令在内核队列里等待。
+- **独立渲染页**：SoulMate 面板不再内嵌 Avatar。虚拟形象由 Avatar 自己的浏览器页面（默认 `http://127.0.0.1:50030`）渲染；页面通过 SSE 连接内核，模型加载完成后调用 `/api/ready` 声明就绪，没有渲染页时指令在内核队列里等待或过期。SoulMate 的启动/退出条件播报在没有独立渲染页时直接回退到主机播放。
 - **启动/退出条件播报**：`PipelineManager._play_avatar_announcement()` 在 `_play_announcement_locally()` 合成出 `service_start`/`service_stop` 的 WAV 后被调用。启动时等待 Avatar 服务（自动拉起后最多 `_AVATAR_SERVICE_WAIT`=6 秒），发送 `enter`（`force: true`，最多 `_AVATAR_STARTUP_WAIT`=10 秒等待确认），再用 `asyncio.create_task` 发送带 WAV 与文本的 `speak`（`muted: true`，超时按音频时长 + 20 秒），同时仍在本机系统播放器播放同一 WAV；任一环节不可用或未确认就返回 `None`，回退到普通本机播放。退出时要求 `display_ready()`（`/api/state` 的 `ready_clients > 0`），发送 `leave`（带 WAV 与文本），等浏览器做完告别动作、说完并走出界面并 `ack` 后才返回；`__main__.SoulMateServer.shutdown()` 的 `announce_service_stop()` 会等这条路径结束再关闭 Uvicorn。
 - **对话回合**：`_avatar_chat_context()` 读取 `/api/capabilities` 的 `actions` 与 TTS 音色列表，作为 `avatar` 参数传给支持 `supports_avatar_control` 的 LLM 适配器（`AnimusAdapter`）；`_execute_inner()` 读取 `LLMResult.avatar`，把 `speech.text` 作为合成文本、`speech.voice`/`speech.speed` 作为 TTS 覆盖，写入 run 的 `avatar` 字段。Avatar 模块启用且 `display_ready()` 为真时跳过流式 TTS，改为合成完整 WAV 后以 `speak` 指令（`muted` 取决于 `tts_playback`，附带 `actions`）发给 Avatar：`tts_playback=system` 时主机照常播放、Avatar 静音只做口型；`tts_playback=browser` 且 Avatar 确认成功时 `run["audio_output"]="avatar"`，否则保持 `system`/`browser`，确认失败记录 `run["avatar_error"]`。run 额外字段：`avatar_active`、`avatar`（`speech_text`/`voice`/`speed`/`actions`）、`avatar_error`。
 
@@ -160,7 +160,7 @@ sequenceDiagram
 
 - 运行创建后状态为 `queued`，获取 `_run_lock` 后进入 `running`；每个阶段按 `input` → `asr` → `llm` → `tts` 推进，阶段状态为 `pending`、`running`、`done`、`failed` 或 `skipped`。文本输入的 ASR 为 `skipped`。失败会中止后续阶段，失败被归属到当时阶段（`_StageFailure`）；流式产生的 `partial_reply` 和已产生的文本/音频仍留在运行中。
 - 全局锁保证同一时刻只有一个运行执行，即使请求或 KWS 事件同时到达也只是排队。这是单用户本地应用的简化设计，也意味着 TTS 合成慢时会阻塞下一轮。
-- TTS 阶段默认使用系统播放：当 `tts_playback=system`、`tts_streaming=true` 且适配器实现 `synth_stream()` 时，`PipelineManager._stream_tts()` 消费原始 PCM 分块，通过 `playback.open_stream_player()` 边收边播（Windows 用 `waveOut`；其它平台依次尝试 `ffplay`/`mpv`/`aplay` 的 stdin 输入），同时累积全部分块并由 `wav_from_pcm()` 写出最终 WAV。系统播放成功时 `run["audio_output"]="system"` 且 `run["tts_streaming"]=true`，前端不再自动播放，仅保留页面手动回放；播放器不可用/失败时 `audio_output="browser"` 并记录 `playback_error`，由浏览器回退。`tts_streaming=false`、`tts_playback=browser` 或适配器不支持流式时走 `synth()` 完整 WAV；系统模式在 WAV 落盘后交给 `play_wav_file()` 播放。流式合成中途出错时会中止播放器并回退为完整合成。启用 Avatar 且其渲染页就绪时该阶段改走完整 WAV（`tts_streaming` 不生效），并用 `speak` 指令把同一段 WAV 与 `actions` 发给 Avatar；`tts_playback=browser` 时由 Avatar 播放（`audio_output="avatar"`），`system` 仍由主机扬声器播放。
+- TTS 阶段默认使用系统播放：当 `tts_playback=system`、`tts_streaming=true` 且适配器实现 `synth_stream()` 时，`PipelineManager._stream_tts()` 消费原始 PCM 分块，通过 `playback.open_stream_player()` 边收边播（Windows 用 `waveOut`；其它平台依次尝试 `ffplay`/`mpv`/`aplay` 的 stdin 输入），同时累积全部分块并由 `wav_from_pcm()` 写出最终 WAV。系统播放成功时 `run["audio_output"]="system"` 且 `run["tts_streaming"]=true`，前端不再自动播放，仅保留页面手动回放；播放器不可用/失败时 `audio_output="browser"` 并记录 `playback_error`，由浏览器回退。`tts_streaming=false`、`tts_playback=browser` 或适配器不支持流式时走 `synth()` 完整 WAV；系统模式在 WAV 落盘后交给 `play_wav_file()` 播放。流式合成中途出错时会中止播放器并回退为完整合成。启用 Avatar 且其独立渲染页就绪时该阶段改走完整 WAV（`tts_streaming` 不生效），并用 `speak` 指令把同一段 WAV 与 `actions` 发给 Avatar；`tts_playback=browser` 时由 Avatar 播放（`audio_output="avatar"`），`system` 仍由主机扬声器播放。
 - 所有运行和阶段转换都通过 `_save_run()` 原子写入 `data/runs/<id>.json`。启动加载时会扫描运行文件，把遗留的 `queued`/`running` 改判为 `failed`（“服务在运行完成前重启”）。取消任务也按同样方式标记失败。
 - 输入音频写入 `data/audio/<id>.input.<ext>`（扩展名由文件名或 content-type 确定，支持 WAV/MP3/M4A/WebM/OGG/FLAC 等）；合成结果固定写为 `<id>.output.wav`。`public_run()` 去掉内部 `input.file` 和 `output_file`，API 用 `input` / `output_audio_url` 暴露受控读取入口。ASR 转写后的唤醒词剥离读取配置顶层 `wake_words`，不再读取 `wake.options.wake_words`。
 - 裁剪按 `retain_runs` 进行：优先删除最旧的终态（`succeeded`/`failed`）运行及其 JSON 和音频；没有终态可删时停止。裁剪发生在启动、每次运行结束和热切换配置后。`summary()` 按总运行、活动运行、成功、失败统计。
@@ -220,4 +220,4 @@ class PiperTTSAdapter(BaseAdapter):
 
 ## 已知边界
 
-运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 流式播放依赖主机系统音频输出：Windows 使用 `waveOut` 流式 PCM，其它平台需要 `ffplay`/`mpv`/`aplay` 之一，缺失或没有音频设备时回退浏览器；流式中途失败会回退完整合成，可能从头重播已播出的部分；`tts_playback=browser` 仍使用完整 WAV 而非浏览器内流式播放。Avatar 的展示只存在于浏览器渲染页：没有打开 SoulMate 面板或页面被关闭时，入队指令按其 TTL 等待（`enter` 长期保留，`speak` 30 秒、`leave` 60 秒后过期），启动/退出语句会回退到主机播报；Avatar 只接收完整 WAV（非流式），并要求浏览器允许播放；多个渲染页同时在线时以内嵌（embed）页面为主。配置热应用前先把新配置写入磁盘；本地项目可单模块或一键拉起，也可按配置端口和命令行特征关闭进程，但没有常驻监控、自动重启或跨主机进程管理，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。条件播报只保存在进程内存中；主路径依赖运行 SoulMate 的主机有可用音频输出，缺失时回退到页面轮询与浏览器自动播放权限；唤醒词同步依赖本地 KWS 项目文件和 PowerShell 生成脚本，不管理 KWS 的其它关键词格式（增强分数、单关键词阈值）。完整重启 KWS 服务会按端口和 `kws.server` 命令行匹配进程，非本机地址或无法确认进程时只写文件并给出提示，不会贸然结束其它服务。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。
+运行队列全局串行；不保存 KWS 游标，重启/热切换不补播旧事件；没有运行恢复或断点续跑；没有内置 TLS、账号或 RBAC；TTS 流式播放依赖主机系统音频输出：Windows 使用 `waveOut` 流式 PCM，其它平台需要 `ffplay`/`mpv`/`aplay` 之一，缺失或没有音频设备时回退浏览器；流式中途失败会回退完整合成，可能从头重播已播出的部分；`tts_playback=browser` 仍使用完整 WAV 而非浏览器内流式播放。Avatar 的展示只存在于独立的浏览器渲染页：没有打开 Avatar 页面或页面被关闭时，入队指令按其 TTL 等待（`enter` 长期保留，`speak` 30 秒、`leave` 60 秒后过期），启动/退出语句会回退到主机播报；Avatar 只接收完整 WAV（非流式），并要求浏览器允许播放；多个渲染页同时在线时由 Avatar 内核选择主客户端（内嵌 embed 页面优先）。配置热应用前先把新配置写入磁盘；本地项目可单模块或一键拉起，也可按配置端口和命令行特征关闭进程，但没有常驻监控、自动重启或跨主机进程管理，KWS / ASR / CosyVoice 的启动依赖 PowerShell，CosyVoice 启动器固定监听 `0.0.0.0`。条件播报只保存在进程内存中；主路径依赖运行 SoulMate 的主机有可用音频输出，缺失时回退到页面轮询与浏览器自动播放权限；唤醒词同步依赖本地 KWS 项目文件和 PowerShell 生成脚本，不管理 KWS 的其它关键词格式（增强分数、单关键词阈值）。完整重启 KWS 服务会按端口和 `kws.server` 命令行匹配进程，非本机地址或无法确认进程时只写文件并给出提示，不会贸然结束其它服务。以上取舍使单用户本地部署保持简单，也意味着它不是多租户或高并发服务。

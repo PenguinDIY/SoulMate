@@ -15,9 +15,9 @@
   };
   const VIEW_META = {
     overview: ['总览', '你的五个模块，正在一条链路上呼吸。'],
-    studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过四个语音模块，再由 Avatar 演出来。'],
+    studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过语音链路。'],
     modules: ['模块管理', '统一管理五个项目的连接、参数与远端设置。'],
-    announcements: ['条件语句', '在服务启动/退出与 CosyVoice 显存搬运时，播放你为每个条件配置的语句；Avatar 会同步表演。'],
+    announcements: ['条件语句', '在服务启动/退出与 CosyVoice 显存搬运时，播放你为每个条件配置的语句。'],
     runs: ['运行记录', '每一次语音的来龙去脉都保存在本地。']
   };
   const state = {
@@ -27,8 +27,7 @@
     seenRuns: new Set(), autoplayed: new Set(), mic: null, micTimer: null,
     recording: false, micStart: 0, runsSignature: '', loaded: false, autoPlay: false,
     offloadBusy: false,
-    eventOptions: [], announcementPolling: false, lastAnnouncementAudio: '', lastAnnouncementObjectUrl: '',
-    avatarFrameSrc: '', avatarWarmupTimer: null
+    eventOptions: [], announcementPolling: false, lastAnnouncementAudio: '', lastAnnouncementObjectUrl: ''
   };
   let toastTimer = null;
   let bulkNoticeTimer = null;
@@ -136,52 +135,6 @@
 
   function healthFor(role) {
     return state.status && state.status.modules ? state.status.modules.find((item) => item.role === role) : null;
-  }
-
-  function avatarBaseUrl() {
-    const module = state.config && state.config.modules ? state.config.modules.avatar : null;
-    if (!module || !module.enabled) return '';
-    const base = String(module.base_url || '').trim().replace(/\/+$/, '');
-    return /^https?:\/\//i.test(base) ? base : '';
-  }
-
-  function syncAvatarFrame() {
-    const layer = $('#avatar-layer');
-    const frame = $('#avatar-frame');
-    if (!layer || !frame) return;
-    const base = avatarBaseUrl();
-    const health = healthFor('avatar');
-    if (!base || !health || !health.ok) {
-      layer.hidden = true;
-      if (state.avatarFrameSrc) {
-        state.avatarFrameSrc = '';
-        frame.src = 'about:blank';
-      }
-      return;
-    }
-    const desired = `${base}/?embed=1`;
-    if (state.avatarFrameSrc !== desired) {
-      state.avatarFrameSrc = desired;
-      frame.src = desired;
-    }
-    layer.hidden = false;
-  }
-
-  function scheduleAvatarWarmup() {
-    if (state.avatarWarmupTimer) return;
-    const module = state.config && state.config.modules ? state.config.modules.avatar : null;
-    if (!module || !module.enabled) return;
-    if (healthFor('avatar') && healthFor('avatar').ok) return;
-    let tries = 0;
-    const tick = async () => {
-      tries += 1;
-      await refreshStatus();
-      if ((healthFor('avatar') && healthFor('avatar').ok) || tries >= 18) {
-        clearInterval(state.avatarWarmupTimer);
-        state.avatarWarmupTimer = null;
-      }
-    };
-    state.avatarWarmupTimer = setInterval(tick, 700);
   }
 
   function ttsOffloadInfo() {
@@ -335,8 +288,6 @@
       updateStudioWatch();
       closeTokenModal();
       state.loaded = true;
-      syncAvatarFrame();
-      scheduleAvatarWarmup();
       navigate(state.view || 'overview');
       startPolling();
     } catch (err) {
@@ -361,7 +312,6 @@
       updateOffloadToggle();
       updateStudioWatch();
       updateModuleDots();
-      syncAvatarFrame();
       if (state.view === 'overview') renderOverview();
       if (state.view === 'modules' && state.selectedRole === 'avatar') loadRemote('avatar');
     } catch (err) {
@@ -460,7 +410,7 @@ function pipelineHtml() {
     const watcherText = watcher.state === 'watching' ? '监听中' : ({ error: '异常', starting: '启动中', disabled: '未启用', stopped: '已停止' }[watcher.state] || '未监听');
     const recent = state.runs.slice(0, 3).map(runSummaryHtml).join('') || '<div class="empty-state"><p>还没有对话记录。</p></div>';
     $('#overview-content').innerHTML = `
-      <section class="hero"><div class="hero-inner"><span class="hero-kicker">● 五模块已接入 · 灵魂伴侣</span><h2>把听见的，变成<em>回应</em>。</h2><p>KWS 负责听见，ASR 把语音变成文字，Animus 给出回应，CosyVoice 再把回应说给你听，Avatar 则用虚拟形象把它演出来。五个项目保持独立，经 HTTP 边界连成一条链路。</p><div class="hero-actions"><button class="btn btn-primary" data-view="studio">开始对话</button><button class="btn btn-ghost" data-view="modules">管理五个模块</button></div></div></section>
+      <section class="hero"><div class="hero-inner"><span class="hero-kicker">● 五模块已接入 · 灵魂伴侣</span><h2>把听见的，变成<em>回应</em>。</h2><p>KWS 负责听见，ASR 把语音变成文字，Animus 给出回应，CosyVoice 再把回应说给你听；Avatar 作为独立的虚拟形象内核可选接入。五个项目保持独立，经 HTTP 边界连成一条链路。</p><div class="hero-actions"><button class="btn btn-primary" data-view="studio">开始对话</button><button class="btn btn-ghost" data-view="modules">管理五个模块</button></div></div></section>
       <section class="card"><div class="card-head"><div><span class="eyebrow">PIPELINE</span><h2>一条链路，五次呼吸</h2></div><span class="tiny-badge">${Number(summary.total || 0)} 次运行</span></div><div class="pipeline-grid">${pipelineHtml()}</div></section>
       <div class="stat-row"><div class="stat-card"><div class="stat-value">${Number(summary.total || 0)}</div><div class="stat-label">累计运行</div></div><div class="stat-card"><div class="stat-value">${Number(summary.succeeded || 0)}</div><div class="stat-label">已完成</div></div><div class="stat-card"><div class="stat-value">${Number(summary.failed || 0)}</div><div class="stat-label">失败</div></div><div class="stat-card"><div class="stat-value">${Number(summary.active || 0)}</div><div class="stat-label">进行中</div></div></div>`;
     $('#overview-content').insertAdjacentHTML('beforeend', `<div class="overview-grid">
@@ -691,8 +641,6 @@ function renderModuleTabs() {
       const data = await request('/api/config', { method: 'PUT', body: payload });
       state.config = data.config;
       initDraft(role);
-      syncAvatarFrame();
-      scheduleAvatarWarmup();
       renderModuleTabs();
       renderModuleForm();
       renderPipelinePanel();
