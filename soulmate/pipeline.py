@@ -46,6 +46,7 @@ _ANNOUNCEMENT_RETRY_WINDOW = 120.0
 _ANNOUNCEMENT_MAX_ATTEMPTS = 10
 _ANNOUNCEMENT_RETENTION = 100
 _AVATAR_STARTUP_WAIT = 10.0
+_AVATAR_DISPLAY_WAIT = 10.0
 _AVATAR_SERVICE_WAIT = 6.0
 _AVATAR_COMMAND_GRACE = 20.0
 
@@ -152,6 +153,8 @@ class PipelineManager:
         self._auto_launch_results: list[dict[str, Any]] = []
         self._avatar_startup_wait = _AVATAR_STARTUP_WAIT
         self._avatar_service_wait = _AVATAR_SERVICE_WAIT
+        self._avatar_display_wait = _AVATAR_DISPLAY_WAIT
+        self.avatar_display_expected = False
         self._load_runs()
         for stale in self.audio_dir.glob("announce-*.wav"):
             stale.unlink(missing_ok=True)
@@ -834,6 +837,20 @@ class PipelineManager:
             logger.exception("Could not check whether the Avatar display is ready")
             return False
 
+    async def _wait_for_avatar_display(self) -> bool:
+        """Wait briefly for the standalone page opened at startup to connect."""
+
+        if await self._avatar_display_ready():
+            return True
+        if not self.avatar_display_expected:
+            return False
+        deadline = time.monotonic() + max(0.0, self._avatar_display_wait)
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.25)
+            if await self._avatar_display_ready():
+                return True
+        return False
+
     async def _tts_voice_choices(self) -> list[str]:
         modules = self._config.get("modules") or {}
         tts = self._adapters.get("tts")
@@ -914,10 +931,12 @@ class PipelineManager:
         if event == "service_start":
             if not await self._wait_for_avatar_service(startup=True):
                 return None
-            if not await self._avatar_display_ready():
-                # Avatar is shown only in its own browser page. Without one,
-                # fall back to the host speaker immediately instead of waiting
-                # for an enter acknowledgement that will never arrive.
+            if not await self._wait_for_avatar_display():
+                # The Avatar is shown only in its own browser page. With
+                # --open SoulMate starts that page alongside the panel; if it
+                # still does not connect (or was not opened), fall back to the
+                # host speaker instead of waiting for an enter acknowledgement
+                # that will never arrive.
                 return None
             try:
                 enter = await adapter.command(

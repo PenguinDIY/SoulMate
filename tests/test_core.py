@@ -25,6 +25,7 @@ from soulmate.audio import audio_extension, clean_for_speech, strip_wake_prefix,
 from soulmate.config import (
     DEFAULT_PIPELINE,
     SettingsStore,
+    avatar_display_url,
     default_config,
     normalize_config,
 )
@@ -369,6 +370,20 @@ class FakeAvatar(FakeAdapter):
         return {"ok": True, "action": payload.get("action")}
 
 
+class DelayedAvatar(FakeAvatar):
+    """Display readiness appears after the first startup poll."""
+
+    def __init__(self):
+        super().__init__(ready=False)
+        self.display_checks = 0
+
+    async def display_ready(self):
+        self.display_checks += 1
+        if self.display_checks >= 2:
+            self.ready = True
+        return self.ready
+
+
 class FakeWake(FakeAdapter):
     role = "wake"
     kind = "kws"
@@ -462,6 +477,16 @@ def test_audio_extension_and_wav_duration():
 
 
 # ---------- configuration ----------
+
+
+def test_avatar_display_url_requires_enabled_module():
+    config = default_config()
+    assert avatar_display_url(config) == "http://127.0.0.1:50030/"
+    config["modules"]["avatar"]["enabled"] = False
+    assert avatar_display_url(config) is None
+    config["modules"]["avatar"]["enabled"] = True
+    config["modules"]["avatar"]["base_url"] = "ftp://127.0.0.1:50030"
+    assert avatar_display_url(config) is None
 
 
 def test_default_and_environment_configuration(monkeypatch, tmp_path):
@@ -1213,6 +1238,38 @@ def test_avatar_startup_falls_back_without_display(tmp_path, monkeypatch):
     assert avatar.commands == []
     assert tts.texts == ["欢迎回来", "下次见"]
     assert len(played) == 2
+
+
+def test_avatar_startup_waits_for_auto_opened_display(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update({"event_phrases": [{"event": "service_start", "text": "欢迎回来"}]})
+    tts = FakeTTS()
+    avatar = DelayedAvatar()
+    played = []
+    monkeypatch.setattr(
+        pipeline_module,
+        "play_wav_file",
+        lambda path, wait=True: played.append(Path(path)),
+    )
+    app = make_app(store, {"tts": tts, "avatar": avatar})
+    manager = app.state.manager
+    manager.avatar_display_expected = True
+    manager._avatar_display_wait = 2.0
+    with TestClient(app) as client:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            commands = [command.get("type") for command in avatar.commands]
+            if "enter" in commands and "speak" in commands and played:
+                break
+            time.sleep(0.02)
+        commands = [command.get("type") for command in avatar.commands]
+        assert commands[:2] == ["enter", "speak"], avatar.commands
+        assert avatar.commands[0]["force"] is True
+        assert avatar.commands[1]["text"] == "欢迎回来"
+        assert avatar.commands[1]["muted"] is True
+        assert client.get("/api/announcements").json()["events"] == []
+    assert tts.texts == ["欢迎回来"]
+    assert len(played) == 1
 
 
 def test_avatar_reply_controls_speech_and_actions(tmp_path, monkeypatch):

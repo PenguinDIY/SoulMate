@@ -313,6 +313,19 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     return config
 
 
+def avatar_display_url(config: dict[str, Any]) -> str | None:
+    """Return the Avatar project's standalone browser page when it is enabled."""
+
+    module = (config.get("modules") or {}).get("avatar")
+    if not isinstance(module, dict) or not module.get("enabled"):
+        return None
+    base_url = str(module.get("base_url") or "").strip().rstrip("/")
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return base_url + "/"
+
+
 class SettingsStore:
     """JSON-backed settings with validation, secret masking and atomic writes."""
 
