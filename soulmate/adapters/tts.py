@@ -88,8 +88,8 @@ class CosyVoiceAdapter(BaseAdapter):
                 result.append(item)
         return result
 
-    async def _resolve_voice(self) -> str:
-        voice = str(self.options.get("voice") or "").strip()
+    async def _resolve_voice(self, override: str | None = None) -> str:
+        voice = str(override or self.options.get("voice") or "").strip()
         if not voice:
             available = await self.voices()
             if not available:
@@ -97,18 +97,25 @@ class CosyVoiceAdapter(BaseAdapter):
             voice = available[0]
         return voice
 
-    def _tts_payload(self, text: str, voice: str, *, stream: bool, fmt: str) -> dict[str, Any]:
+    def _tts_payload(
+        self, text: str, voice: str, *, stream: bool, fmt: str, speed: float | None = None
+    ) -> dict[str, Any]:
+        raw_speed = speed if speed is not None else self.options.get("speed")
+        try:
+            speed_value = float(raw_speed if raw_speed is not None else 1.0)
+        except (TypeError, ValueError):
+            speed_value = 1.0
         return {
             "text": text,
             "spk": voice,
-            "speed": float(self.options.get("speed") or 1.0),
+            "speed": max(0.5, min(2.0, speed_value)),
             "format": fmt,
             "stream": stream,
         }
 
-    async def synth(self, text: str) -> TTSResult:
-        voice = await self._resolve_voice()
-        payload = self._tts_payload(text, voice, stream=False, fmt="wav")
+    async def synth(self, text: str, *, voice: str | None = None, speed: float | None = None) -> TTSResult:
+        resolved_voice = await self._resolve_voice(voice)
+        payload = self._tts_payload(text, resolved_voice, stream=False, fmt="wav", speed=speed)
         response = await self._request(
             "POST", "/api/tts", json=payload, timeout=self._timeout(180.0)
         )
@@ -116,10 +123,12 @@ class CosyVoiceAdapter(BaseAdapter):
         _ensure_wav(response.content, content_type)
         return TTSResult(audio=response.content, content_type="audio/wav")
 
-    async def synth_stream(self, text: str) -> AsyncIterator[TTSChunk]:
+    async def synth_stream(
+        self, text: str, *, voice: str | None = None, speed: float | None = None
+    ) -> AsyncIterator[TTSChunk]:
         """Yield raw PCM chunks from `/api/tts` with `stream: true`."""
-        voice = await self._resolve_voice()
-        payload = self._tts_payload(text, voice, stream=True, fmt="pcm")
+        resolved_voice = await self._resolve_voice(voice)
+        payload = self._tts_payload(text, resolved_voice, stream=True, fmt="pcm", speed=speed)
         url = self._url("/api/tts")
         emitted = False
         try:
@@ -235,14 +244,19 @@ class OpenAITTSAdapter(BaseAdapter):
         except Exception as exc:
             return self._health(False, "offline", _short(str(exc)), {}, started)
 
-    async def synth(self, text: str) -> TTSResult:
+    async def synth(self, text: str, *, voice: str | None = None, speed: float | None = None) -> TTSResult:
         options = self.options
+        try:
+            raw_speed = speed if speed is not None else options.get("speed")
+            speed_value = max(0.5, min(2.0, float(raw_speed if raw_speed is not None else 1.0)))
+        except (TypeError, ValueError):
+            speed_value = 1.0
         payload = {
             "model": str(options.get("model") or "tts-1"),
             "input": text,
-            "voice": str(options.get("voice") or "alloy"),
+            "voice": str(voice or options.get("voice") or "alloy"),
             "response_format": "wav",
-            "speed": float(options.get("speed") or 1.0),
+            "speed": speed_value,
         }
         response = await self._request(
             "POST", "/audio/speech", json=payload, timeout=self._timeout(180.0)

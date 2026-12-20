@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SoulMate · 灵魂伴侣</title>
-  <meta name="description" content="SoulMate 灵魂伴侣 — 把 KWS、ASR、Animus、CosyVoice 串成一条语音对话链路。">
+  <meta name="description" content="SoulMate 灵魂伴侣 — 把 KWS、ASR、Animus、CosyVoice 与 Avatar 串成一条语音对话链路。">
   <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/styles.css">
   <script defer src="/static/app.js"></script>
@@ -68,7 +68,7 @@
       <header class="topbar">
         <div>
           <h1 id="page-title">总览</h1>
-          <p id="page-subtitle">你的四个语音模块，正在一条链路上呼吸。</p>
+          <p id="page-subtitle">你的五个模块，正在一条链路上呼吸。</p>
         </div>
         <div class="top-status" id="top-status" aria-live="polite">
           <span class="status-dot"></span><span>连接中…</span>
@@ -165,8 +165,8 @@
         <div class="section-heading">
           <div>
             <span class="eyebrow">MODULES</span>
-            <h2>统一管理四个模块</h2>
-            <p>每个模块都可以换适配器、改连接地址、调管线参数。保存后热切换，不需要重启 SoulMate。一键启动/关闭使用已保存的本地项目配置。</p>
+            <h2>统一管理五个模块</h2>
+            <p>每个模块都可以换适配器、改连接地址、调管线参数。保存后热切换，不需要重启 SoulMate。一键启动/关闭使用已保存的本地项目配置；第五个模块 Avatar 负责在浏览器里展示并表演虚拟形象。</p>
           </div>
           <div class="heading-actions">
             <button class="btn btn-primary btn-sm" id="start-all-modules-btn" type="button">一键启动</button>
@@ -186,7 +186,7 @@
           <div>
             <span class="eyebrow">EVENT PHRASES</span>
             <h2>服务变化或显存搬运时，播放一句话</h2>
-            <p>目前固定为“启动服务”“退出服务”“释放显存”“加载显存”几种条件，和说话内容无关。每个条件下可以独立新增或删除多条语句，触发时随机选择一条；保存后立即生效。播报默认由运行 SoulMate 的这台机器的系统扬声器直接播放，不受浏览器自动播放限制；仅当本机播放失败时才回退到页面播放。</p>
+            <p>目前固定为“启动服务”“退出服务”“释放显存”“加载显存”几种条件，和说话内容无关。每个条件下可以独立新增或删除多条语句，触发时随机选择一条；保存后立即生效。播报由运行 SoulMate 的这台机器的系统扬声器播放，不受浏览器自动播放限制。若 Avatar 虚拟形象已连接，启动/退出语句会同步驱动它的口型、表情与动作；退出时会先等它完成告别并走出界面，再结束 SoulMate。“启动服务”的 Avatar 会先从侧边探出头，再进入界面开口。</p>
           </div>
         </div>
         <div class="card announcement-card">
@@ -230,6 +230,10 @@
         </div>
       </form>
     </div>
+  </div>
+
+  <div class="avatar-layer" id="avatar-layer" hidden>
+    <iframe id="avatar-frame" class="avatar-frame" title="Avatar 虚拟形象" tabindex="-1" allow="autoplay; fullscreen"></iframe>
   </div>
 
   <div id="bulk-notice" class="top-notice" role="status" aria-live="polite"></div>

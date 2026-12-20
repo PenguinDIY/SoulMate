@@ -7,12 +7,13 @@ from typing import Any
 
 from ..launcher import default_launch, launch_spec
 from .asr import ASRAdapter, OpenAIASRAdapter
+from .avatar import AvatarAdapter
 from .base import AdapterError, BaseAdapter, HealthResult, OptionField
 from .llm import AnimusAdapter, OpenAILLMAdapter
 from .tts import CosyVoiceAdapter, OpenAITTSAdapter
 from .wake import KWSWakeAdapter, ManualWakeAdapter
 
-ROLE_ORDER = ("wake", "asr", "llm", "tts")
+ROLE_ORDER = ("wake", "asr", "llm", "tts", "avatar")
 
 ROLE_META: dict[str, dict[str, Any]] = {
     "wake": {
@@ -39,6 +40,12 @@ ROLE_META: dict[str, dict[str, Any]] = {
         "description": "把回复合成为自然语音，返回 WAV 音频。",
         "default_kind": "cosyvoice",
     },
+    "avatar": {
+        "label": "Avatar 虚拟形象",
+        "short": "Avatar",
+        "description": "在浏览器中展示 Live2D 虚拟形象，并接收语音、表情与动作控制。",
+        "default_kind": "avatar",
+    },
 }
 
 KINDS: dict[str, dict[str, type[BaseAdapter]]] = {
@@ -46,6 +53,7 @@ KINDS: dict[str, dict[str, type[BaseAdapter]]] = {
     "asr": {"asr": ASRAdapter, "openai_asr": OpenAIASRAdapter},
     "llm": {"animus": AnimusAdapter, "openai_llm": OpenAILLMAdapter},
     "tts": {"cosyvoice": CosyVoiceAdapter, "openai_tts": OpenAITTSAdapter},
+    "avatar": {"avatar": AvatarAdapter},
 }
 
 

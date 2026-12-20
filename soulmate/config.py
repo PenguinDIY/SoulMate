@@ -23,6 +23,7 @@ DEFAULT_URLS = {
     "asr": ("SOULMATE_ASR_URL", "http://127.0.0.1:50010"),
     "llm": ("SOULMATE_LLM_URL", "http://127.0.0.1:7788"),
     "tts": ("SOULMATE_TTS_URL", "http://127.0.0.1:50000"),
+    "avatar": ("SOULMATE_AVATAR_URL", "http://127.0.0.1:50030"),
 }
 DEFAULT_PIPELINE = {
     "retain_runs": 100,

@@ -3,8 +3,8 @@
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
-  const ROLES = ['wake', 'asr', 'llm', 'tts'];
-  const ROLE_SHORT = { wake: 'KWS', asr: 'ASR', llm: 'Animus', tts: 'CosyVoice' };
+  const ROLES = ['wake', 'asr', 'llm', 'tts', 'avatar'];
+  const ROLE_SHORT = { wake: 'KWS', asr: 'ASR', llm: 'Animus', tts: 'CosyVoice', avatar: 'Avatar' };
   const STAGE_LABEL = { input: '语音输入', asr: 'ASR 转写', llm: '大模型对话', tts: '语音合成' };
   const ORIGIN_LABEL = { kws: 'KWS 唤醒', panel_audio: '面板语音', panel_text: '文本' };
   const TERMINAL = ['succeeded', 'failed'];
@@ -14,10 +14,10 @@
     queued: '排队中', running: '进行中', succeeded: '已完成', failed: '失败', skipped: '已跳过'
   };
   const VIEW_META = {
-    overview: ['总览', '你的四个语音模块，正在一条链路上呼吸。'],
-    studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过四个模块。'],
-    modules: ['模块管理', '统一管理四个项目的连接、参数与远端设置。'],
-    announcements: ['条件语句', '在服务启动/退出与 CosyVoice 显存搬运时，通过本机系统扬声器播放你为每个条件配置的语句。'],
+    overview: ['总览', '你的五个模块，正在一条链路上呼吸。'],
+    studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过四个语音模块，再由 Avatar 演出来。'],
+    modules: ['模块管理', '统一管理五个项目的连接、参数与远端设置。'],
+    announcements: ['条件语句', '在服务启动/退出与 CosyVoice 显存搬运时，播放你为每个条件配置的语句；Avatar 会同步表演。'],
     runs: ['运行记录', '每一次语音的来龙去脉都保存在本地。']
   };
   const state = {
@@ -27,7 +27,8 @@
     seenRuns: new Set(), autoplayed: new Set(), mic: null, micTimer: null,
     recording: false, micStart: 0, runsSignature: '', loaded: false, autoPlay: false,
     offloadBusy: false,
-    eventOptions: [], announcementPolling: false, lastAnnouncementAudio: '', lastAnnouncementObjectUrl: ''
+    eventOptions: [], announcementPolling: false, lastAnnouncementAudio: '', lastAnnouncementObjectUrl: '',
+    avatarFrameSrc: '', avatarWarmupTimer: null
   };
   let toastTimer = null;
   let bulkNoticeTimer = null;
@@ -135,6 +136,52 @@
 
   function healthFor(role) {
     return state.status && state.status.modules ? state.status.modules.find((item) => item.role === role) : null;
+  }
+
+  function avatarBaseUrl() {
+    const module = state.config && state.config.modules ? state.config.modules.avatar : null;
+    if (!module || !module.enabled) return '';
+    const base = String(module.base_url || '').trim().replace(/\/+$/, '');
+    return /^https?:\/\//i.test(base) ? base : '';
+  }
+
+  function syncAvatarFrame() {
+    const layer = $('#avatar-layer');
+    const frame = $('#avatar-frame');
+    if (!layer || !frame) return;
+    const base = avatarBaseUrl();
+    const health = healthFor('avatar');
+    if (!base || !health || !health.ok) {
+      layer.hidden = true;
+      if (state.avatarFrameSrc) {
+        state.avatarFrameSrc = '';
+        frame.src = 'about:blank';
+      }
+      return;
+    }
+    const desired = `${base}/?embed=1`;
+    if (state.avatarFrameSrc !== desired) {
+      state.avatarFrameSrc = desired;
+      frame.src = desired;
+    }
+    layer.hidden = false;
+  }
+
+  function scheduleAvatarWarmup() {
+    if (state.avatarWarmupTimer) return;
+    const module = state.config && state.config.modules ? state.config.modules.avatar : null;
+    if (!module || !module.enabled) return;
+    if (healthFor('avatar') && healthFor('avatar').ok) return;
+    let tries = 0;
+    const tick = async () => {
+      tries += 1;
+      await refreshStatus();
+      if ((healthFor('avatar') && healthFor('avatar').ok) || tries >= 18) {
+        clearInterval(state.avatarWarmupTimer);
+        state.avatarWarmupTimer = null;
+      }
+    };
+    state.avatarWarmupTimer = setInterval(tick, 700);
   }
 
   function ttsOffloadInfo() {
@@ -288,6 +335,8 @@
       updateStudioWatch();
       closeTokenModal();
       state.loaded = true;
+      syncAvatarFrame();
+      scheduleAvatarWarmup();
       navigate(state.view || 'overview');
       startPolling();
     } catch (err) {
@@ -312,7 +361,9 @@
       updateOffloadToggle();
       updateStudioWatch();
       updateModuleDots();
+      syncAvatarFrame();
       if (state.view === 'overview') renderOverview();
+      if (state.view === 'modules' && state.selectedRole === 'avatar') loadRemote('avatar');
     } catch (err) {
       /* keep the last known status */
     }
@@ -367,7 +418,17 @@
   function playbackBadges(run) {
     const badges = [];
     if (run.audio_output === 'system') badges.push('<span class="tiny-badge">系统播放</span>');
+    if (run.audio_output === 'avatar') badges.push('<span class="tiny-badge">Avatar 播放</span>');
     if (run.tts_streaming) badges.push('<span class="tiny-badge">流式合成</span>');
+    if (run.avatar_active) badges.push('<span class="tiny-badge">虚拟形象</span>');
+    if (run.avatar && Array.isArray(run.avatar.actions) && run.avatar.actions.length) {
+      const names = run.avatar.actions
+        .slice(0, 3)
+        .map((item) => (item && item.name ? esc(item.name) : ''))
+        .filter(Boolean)
+        .join(' / ');
+      if (names) badges.push(`<span class="tiny-badge">动作 ${names}</span>`);
+    }
     return badges.join('');
   }
 
@@ -380,7 +441,7 @@
   }
 
 function pipelineHtml() {
-    const glyph = { wake: 'K', asr: 'A', llm: 'N', tts: 'C' };
+    const glyph = { wake: 'K', asr: 'A', llm: 'N', tts: 'C', avatar: 'V' };
     return ROLES.map((role, index) => {
       const item = healthFor(role);
       const meta = roleMeta(role);
@@ -399,8 +460,8 @@ function pipelineHtml() {
     const watcherText = watcher.state === 'watching' ? '监听中' : ({ error: '异常', starting: '启动中', disabled: '未启用', stopped: '已停止' }[watcher.state] || '未监听');
     const recent = state.runs.slice(0, 3).map(runSummaryHtml).join('') || '<div class="empty-state"><p>还没有对话记录。</p></div>';
     $('#overview-content').innerHTML = `
-      <section class="hero"><div class="hero-inner"><span class="hero-kicker">● 四模块已接入 · 灵魂伴侣</span><h2>把听见的，变成<em>回应</em>。</h2><p>KWS 负责听见，ASR 把语音变成文字，Animus 给出回应，CosyVoice 再把回应说给你听。四个项目保持独立，经 HTTP 边界连成一条链路。</p><div class="hero-actions"><button class="btn btn-primary" data-view="studio">开始对话</button><button class="btn btn-ghost" data-view="modules">管理四个模块</button></div></div></section>
-      <section class="card"><div class="card-head"><div><span class="eyebrow">PIPELINE</span><h2>一条链路，四次呼吸</h2></div><span class="tiny-badge">${Number(summary.total || 0)} 次运行</span></div><div class="pipeline-grid">${pipelineHtml()}</div></section>
+      <section class="hero"><div class="hero-inner"><span class="hero-kicker">● 五模块已接入 · 灵魂伴侣</span><h2>把听见的，变成<em>回应</em>。</h2><p>KWS 负责听见，ASR 把语音变成文字，Animus 给出回应，CosyVoice 再把回应说给你听，Avatar 则用虚拟形象把它演出来。五个项目保持独立，经 HTTP 边界连成一条链路。</p><div class="hero-actions"><button class="btn btn-primary" data-view="studio">开始对话</button><button class="btn btn-ghost" data-view="modules">管理五个模块</button></div></div></section>
+      <section class="card"><div class="card-head"><div><span class="eyebrow">PIPELINE</span><h2>一条链路，五次呼吸</h2></div><span class="tiny-badge">${Number(summary.total || 0)} 次运行</span></div><div class="pipeline-grid">${pipelineHtml()}</div></section>
       <div class="stat-row"><div class="stat-card"><div class="stat-value">${Number(summary.total || 0)}</div><div class="stat-label">累计运行</div></div><div class="stat-card"><div class="stat-value">${Number(summary.succeeded || 0)}</div><div class="stat-label">已完成</div></div><div class="stat-card"><div class="stat-value">${Number(summary.failed || 0)}</div><div class="stat-label">失败</div></div><div class="stat-card"><div class="stat-value">${Number(summary.active || 0)}</div><div class="stat-label">进行中</div></div></div>`;
     $('#overview-content').insertAdjacentHTML('beforeend', `<div class="overview-grid">
         <section class="card"><div class="card-head"><div><span class="eyebrow">KWS WATCHER</span><h2>唤醒监听</h2></div><span class="tiny-badge">${esc(watcherText)}</span></div><div class="watcher-lines"><div><span>监听状态</span><strong>${esc(watcherText)}</strong></div><div><span>最近轮询</span><strong>${esc(formatTime(watcher.last_poll_at))}</strong></div><div><span>已触发对话</span><strong>${Number(watcher.triggered || 0)}</strong></div><div><span>最近错误</span><strong>${esc(watcher.last_error || '无')}</strong></div></div></section>
@@ -570,8 +631,8 @@ function renderModuleTabs() {
             </div>
             <div class="field is-full">
               <span class="field-label">运行时路径（可选）</span>
-              <input type="text" name="launch_runtime_path" value="${esc(launch.runtime_path || '')}" placeholder="Animus 需要 Node.js；留空则从 PATH 查找 node" ${launchable ? '' : 'disabled'}>
-              <div class="help">KWS / ASR / CosyVoice 的启动脚本会自行寻找 Python；Animus 需要 Node.js，系统 PATH 中没有 node 时可填写 node.exe 的完整路径。</div>
+              <input type="text" name="launch_runtime_path" value="${esc(launch.runtime_path || '')}" placeholder="Animus / Avatar 需要 Node.js；留空则从 PATH 查找 node" ${launchable ? '' : 'disabled'}>
+              <div class="help">KWS / ASR / CosyVoice 的启动脚本会自行寻找 Python；Animus 与 Avatar 需要 Node.js，系统 PATH 中没有 node 时可填写 node.exe 的完整路径。</div>
             </div>
           </div>
           ${launchNote}
@@ -630,6 +691,8 @@ function renderModuleTabs() {
       const data = await request('/api/config', { method: 'PUT', body: payload });
       state.config = data.config;
       initDraft(role);
+      syncAvatarFrame();
+      scheduleAvatarWarmup();
       renderModuleTabs();
       renderModuleForm();
       renderPipelinePanel();
@@ -743,6 +806,46 @@ function renderModuleTabs() {
     </div>`;
   }
 
+  function remoteAvatarHtml(remote) {
+    const current = remote.state || {};
+    const ready = Number(remote.ready_clients || 0) > 0;
+    const phase = String(remote.phase || current.phase || 'hidden');
+    const phaseLabel = {
+      hidden: '隐藏', peeking: '探出头', entering: '进入界面',
+      idle: '待机', speaking: '说话', leaving: '退场'
+    }[phase] || phase;
+    const actions = Array.isArray(remote.actions) ? remote.actions : [];
+    const disabled = ready ? '' : ' disabled';
+    const actionOptions = actions
+      .map((action) => `<option value="${esc(action.name)}">${esc(action.name)}${action.type ? ' · ' + esc(action.type) : ''}</option>`)
+      .join('');
+    const actionBlock = actions.length ? `
+      <div class="form-grid">
+        <div class="field is-full">
+          <span class="field-label">动作</span>
+          <select id="avatar-action-select"${disabled}>${actionOptions}</select>
+          <div class="help">动作名称来自 Avatar 项目的 avatar.config.json；Animus 回复时也会按名称调用这些动作。</div>
+        </div>
+      </div>` : `<div class="remote-note">Avatar 还没有上报可用动作。</div>`;
+    return `<div class="remote-block" id="avatar-remote-block">
+      <div class="remote-title">虚拟形象状态
+        <span class="badge ${ready ? 'ok' : 'muted'}">${esc(phaseLabel)}</span>
+        <span class="badge ${remote.visible ? 'ok' : 'muted'}">${remote.visible ? '已在界面中' : '未出现'}</span>
+      </div>
+      <div class="remote-health">
+        <span class="badge muted">模型 ${esc(remote.model || current.model || '-')}</span>
+        <span class="badge ${ready ? 'ok' : 'warn'}">显示端 ${Number(remote.ready_clients || 0)}/${Number(remote.clients || 0)}</span>
+      </div>
+      ${actionBlock}
+      <div class="remote-actions">
+        <button class="btn btn-ghost btn-sm" type="button" id="avatar-enter-btn"${disabled}>探出头 · 进入</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="avatar-action-send"${disabled}>发送动作</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="avatar-leave-btn"${disabled}>退场</button>
+      </div>
+      <div class="remote-note">“探出头 · 进入”会强制重播从侧边出现并进入的动画；“退场”会播放告别动作、走出界面。启动/退出条件语句会自动驱动这两段。</div>
+    </div>`;
+  }
+
   function remoteGenericHtml(remote) {
     const note = remote.note || '当前适配器没有专属远端设置。';
     return `<div class="remote-block"><div class="remote-note">${esc(note)}</div></div>`;
@@ -816,6 +919,7 @@ function renderModuleTabs() {
     if (role === 'wake' && remote.capabilities && remote.capabilities.settings) body = remoteKwsHtml(remote);
     if (role === 'llm' && remote.capabilities && remote.capabilities.personas) body = remoteAnimusHtml(remote);
     if (role === 'tts' && remote.capabilities && remote.capabilities.voices) body = remoteVoicesHtml(remote);
+    if (role === 'avatar' && remote.capabilities && remote.capabilities.display) body = remoteAvatarHtml(remote);
     const detail = health.detail ? `<div class="error-banner">${esc(health.detail)}</div>` : '';
     wrap.innerHTML = `<div class="card-head"><div><span class="eyebrow">REMOTE</span><h2>远端状态与设置</h2></div>${badge}</div>${detail}${body}`;
   }
@@ -1086,7 +1190,7 @@ function renderStudioRecent() {
 
   async function maybeAutoplay(run) {
     if (!run || run.status !== 'succeeded' || !run.output_audio_url) return;
-    if (run.audio_output === 'system') return;
+    if (run.audio_output === 'system' || run.audio_output === 'avatar') return;
     if (state.view !== 'studio') return;
     if (!$('#autoplay-toggle').checked) return;
     if (state.autoplayed.has(run.id)) return;
@@ -1538,6 +1642,13 @@ function onClick(event) {
       return;
     }
     if (event.target.closest('#animus-reset-session')) { remoteAction('llm', { action: 'reset_latest_session' }); return; }
+    if (event.target.closest('#avatar-enter-btn')) { remoteAction('avatar', { action: 'enter' }, 'Avatar 正在探出头'); return; }
+    if (event.target.closest('#avatar-leave-btn')) { remoteAction('avatar', { action: 'leave' }, 'Avatar 正在退场'); return; }
+    if (event.target.closest('#avatar-action-send')) {
+      const select = $('#avatar-action-select');
+      if (select && select.value) remoteAction('avatar', { action: 'action', name: select.value }, '已向 Avatar 发送动作');
+      return;
+    }
     const voice = event.target.closest('[data-voice]');
     if (voice) { setModuleOption('voice', voice.dataset.voice); return; }
     if (event.target.closest('#refresh-runs')) { pollRuns(); return; }

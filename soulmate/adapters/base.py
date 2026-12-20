@@ -90,6 +90,7 @@ class LLMResult:
     session_id: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
+    avatar: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

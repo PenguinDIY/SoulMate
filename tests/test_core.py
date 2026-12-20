@@ -39,7 +39,7 @@ from soulmate.launcher import (
 import soulmate.launcher as launcher_module
 import soulmate.pipeline as pipeline_module
 
-ROLES = ("wake", "asr", "llm", "tts")
+ROLES = ("wake", "asr", "llm", "tts", "avatar")
 
 
 @pytest.fixture(autouse=True)
@@ -51,6 +51,7 @@ def clean_soulmate_env(monkeypatch):
         "SOULMATE_ASR_URL",
         "SOULMATE_LLM_URL",
         "SOULMATE_TTS_URL",
+        "SOULMATE_AVATAR_URL",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -158,6 +159,33 @@ class FakeLLM(FakeAdapter):
         )
 
 
+class AvatarLLM(FakeLLM):
+    """Fake avatar-aware LLM that records the capability payload it received."""
+
+    supports_avatar_control = True
+
+    def __init__(self, content: str = "好的", avatar: dict | None = None):
+        super().__init__(content=content)
+        self.avatar_plan = avatar or {}
+        self.avatar_contexts = []
+
+    async def chat(self, message, *, on_delta=None, avatar=None):
+        self.messages.append(message)
+        self.avatar_contexts.append(avatar)
+        if self.error:
+            raise self.error
+        if on_delta:
+            on_delta(self.content)
+        return LLMResult(
+            content=self.content,
+            model="fake-model",
+            provider="fake-provider",
+            session_id="sess-1",
+            usage={"total_tokens": 7},
+            avatar=dict(self.avatar_plan),
+        )
+
+
 class SerialLLM(FakeLLM):
     """Records the maximum number of chats that ran at the same time."""
 
@@ -189,9 +217,17 @@ class FakeTTS(FakeAdapter):
         self.audio = audio or make_wav()
         self.error = error
         self.texts = []
+        self.voice_choices = ["voiceA", "voiceB"]
+        self.voice_calls = []
+        self.speed_calls = []
 
-    async def synth(self, text):
+    async def voices(self):
+        return list(self.voice_choices)
+
+    async def synth(self, text, *, voice=None, speed=None):
         self.texts.append(text)
+        self.voice_calls.append(voice)
+        self.speed_calls.append(speed)
         if self.error:
             raise self.error
         return TTSResult(audio=self.audio)
@@ -222,12 +258,12 @@ class FakeOffloadTTS(FakeTTS):
             1.0,
         )
 
-    async def synth(self, text):
+    async def synth(self, text, *, voice=None, speed=None):
         self.text_states.append((text, self.loaded))
         if not self.loaded:
             # CosyVoice loads the model on demand for any TTS request.
             self.loaded = True
-        return await super().synth(text)
+        return await super().synth(text, voice=voice, speed=speed)
 
     async def remote_action(self, payload):
         action = str(payload.get("action") or "")
@@ -280,6 +316,59 @@ class FakeStreamPlayer:
         self.aborted = True
 
 
+class FakeAvatar(FakeAdapter):
+    role = "avatar"
+    kind = "avatar"
+    label = "Fake Avatar"
+    base_url = "http://127.0.0.1:50030"
+
+    def __init__(self, ready: bool = False, ok: bool = True, actions=None):
+        super().__init__()
+        self.options = {"timeout_seconds": 5.0}
+        self.ready = ready
+        self.ok = ok
+        self.actions = actions if actions is not None else [
+            {"name": "smile", "type": "expression", "description": "微笑"},
+            {"name": "wave", "type": "motion", "description": "挥手"},
+        ]
+        self.commands = []
+        self.remote_actions = []
+
+    async def health(self):
+        return HealthResult(
+            self.ok,
+            "ready" if self.ok else "offline",
+            "",
+            {
+                "model": "FakeAvatar",
+                "clients": 1 if self.ready else 0,
+                "ready_clients": 1 if self.ready else 0,
+            },
+            1.0,
+        )
+
+    async def display_ready(self):
+        return self.ready
+
+    async def capabilities(self):
+        return {"actions": [dict(item) for item in self.actions], "model": {"name": "FakeAvatar"}}
+
+    async def command(self, payload, *, wait=False, timeout=None):
+        self.commands.append(dict(payload))
+        if not self.ok or not self.ready:
+            return {"ok": False, "id": len(self.commands), "status": "timeout"}
+        return {
+            "ok": True,
+            "id": len(self.commands),
+            "status": "completed",
+            "action": payload.get("type"),
+        }
+
+    async def remote_action(self, payload):
+        self.remote_actions.append(dict(payload))
+        return {"ok": True, "action": payload.get("action")}
+
+
 class FakeWake(FakeAdapter):
     role = "wake"
     kind = "kws"
@@ -320,6 +409,7 @@ def make_app(store, fakes=None):
     manager._adapters["asr"] = FakeASR()
     manager._adapters["llm"] = FakeLLM()
     manager._adapters["tts"] = FakeTTS()
+    manager._adapters["avatar"] = FakeAvatar()
     if fakes:
         manager._adapters.update(fakes)
     return app
@@ -384,6 +474,7 @@ def test_default_and_environment_configuration(monkeypatch, tmp_path):
         "asr": "asr",
         "llm": "animus",
         "tts": "cosyvoice",
+        "avatar": "avatar",
     }
     assert config["modules"]["llm"]["base_url"] == "http://127.0.0.1:17788"
     assert config["pipeline"] == DEFAULT_PIPELINE
@@ -691,6 +782,9 @@ def test_metadata_health_and_remote_endpoints(tmp_path):
         assert cosyvoice["launch"]["host_supported"] is False
         animus = next(kind for kind in by_role["llm"]["kinds"] if kind["kind"] == "animus")
         assert animus["launch"]["supported"] is True
+        avatar_kind = next(kind for kind in by_role["avatar"]["kinds"] if kind["kind"] == "avatar")
+        assert avatar_kind["launch"]["supported"] is True
+        assert "src/server.js" in avatar_kind["launch"]["project_hint"]
 
         config = client.get("/api/config").json()
         assert config["auth_required"] is False
@@ -1045,6 +1139,108 @@ def test_announcements_fall_back_to_browser_when_local_playback_fails(
         assert audio.status_code == 200 and audio.content.startswith(b"RIFF")
         assert client.post(f"/api/announcements/{started['id']}/ack").status_code == 200
         assert tts.texts == ["欢迎回来"]
+
+
+def test_avatar_service_start_and_stop_route_through_avatar(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update(
+        {
+            "event_phrases": [
+                {"event": "service_start", "text": "欢迎回来"},
+                {"event": "service_stop", "text": "下次见"},
+            ]
+        }
+    )
+    tts = FakeTTS()
+    avatar = FakeAvatar(ready=True)
+    played = []
+    monkeypatch.setattr(
+        pipeline_module,
+        "play_wav_file",
+        lambda path, wait=True: played.append(Path(path)),
+    )
+    app = make_app(store, {"tts": tts, "avatar": avatar})
+    with TestClient(app) as client:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            commands = [command.get("type") for command in avatar.commands]
+            if "enter" in commands and "speak" in commands and played:
+                break
+            time.sleep(0.02)
+        commands = [command.get("type") for command in avatar.commands]
+        assert commands[:2] == ["enter", "speak"], avatar.commands
+        enter = avatar.commands[0]
+        assert enter["force"] is True and enter["type"] == "enter"
+        speak = avatar.commands[1]
+        assert speak["text"] == "欢迎回来"
+        assert speak["muted"] is True
+        assert speak["audio"]
+        assert client.get("/api/announcements").json()["events"] == []
+    assert "leave" in [command.get("type") for command in avatar.commands]
+    leave = next(command for command in avatar.commands if command.get("type") == "leave")
+    assert leave["text"] == "下次见"
+    assert leave["muted"] is True
+    assert len(played) == 2
+    assert tts.texts == ["欢迎回来", "下次见"]
+
+
+def test_avatar_reply_controls_speech_and_actions(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    llm = AvatarLLM(
+        content="我在这里。",
+        avatar={
+            "speech": {"text": "我在这里呀。", "voice": "voiceA", "speed": 1.25},
+            "actions": [
+                {"type": "expression", "name": "smile"},
+                {"type": "motion", "name": "wave"},
+            ],
+        },
+    )
+    tts = FakeTTS()
+    avatar = FakeAvatar(ready=True)
+    played = []
+    monkeypatch.setattr(
+        pipeline_module,
+        "play_wav_file",
+        lambda path, wait=True: played.append(Path(path)),
+    )
+    app = make_app(store, {"llm": llm, "tts": tts, "avatar": avatar})
+    with TestClient(app) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        assert response.status_code == 200, response.text
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert run["reply"] == "我在这里。"
+        assert run["reply_for_speech"] == "我在这里呀。"
+        assert run["audio_output"] == "system"
+        assert run["avatar_active"] is True
+        assert run["avatar"]["speech_text"] == "我在这里呀。"
+        assert run["avatar"]["voice"] == "voiceA"
+        assert run["avatar"]["speed"] == 1.25
+        assert run["avatar"]["actions"] == [
+            {"type": "expression", "name": "smile"},
+            {"type": "motion", "name": "wave"},
+        ]
+        assert llm.avatar_contexts and llm.avatar_contexts[0] == {
+            "actions": [
+                {"name": "smile", "type": "expression", "description": "微笑"},
+                {"name": "wave", "type": "motion", "description": "挥手"},
+            ],
+            "voices": ["voiceA", "voiceB"],
+        }
+        assert tts.texts == ["我在这里呀。"]
+        assert tts.voice_calls == ["voiceA"]
+        assert tts.speed_calls == [1.25]
+        speak_commands = [command for command in avatar.commands if command.get("type") == "speak"]
+        assert len(speak_commands) == 1
+        speak = speak_commands[0]
+        assert speak["text"] == "我在这里呀。"
+        assert speak["muted"] is True
+        assert speak["actions"] == [
+            {"type": "expression", "name": "smile"},
+            {"type": "motion", "name": "wave"},
+        ]
+        assert len(played) == 1
 
 
 def test_tts_offload_and_load_event_phrases(tmp_path, monkeypatch):
@@ -1482,6 +1678,7 @@ def test_launch_config_defaults_migration_and_validation(tmp_path):
     assert migrated["modules"]["wake"]["launch"]["port"] == 50020
     assert migrated["modules"]["asr"]["launch"]["port"] == 50010
     assert migrated["modules"]["tts"]["launch"]["port"] == 50000
+    assert migrated["modules"]["avatar"]["launch"]["port"] == 50030
 
     store = SettingsStore(tmp_path / "data")
     before = store.config
@@ -1603,6 +1800,26 @@ def test_launch_command_construction(tmp_path, monkeypatch):
     assert cmd.env["ANIMUS_HOST"] == "0.0.0.0"
     assert cmd.env["ANIMUS_PORT"] == "17788"
     assert cmd.host_supported is True
+
+    avatar = tmp_path / "Avatar"
+    (avatar / "src").mkdir(parents=True)
+    (avatar / "src" / "server.js").write_text("", encoding="utf-8")
+    cmd = build_launch_command(
+        "avatar",
+        {
+            "kind": "avatar",
+            "launch": {
+                "project_path": str(avatar),
+                "host": "127.0.0.1",
+                "port": 50030,
+                "runtime_path": "C:\\tools\\node.exe",
+            },
+        },
+    )
+    assert cmd.command == ["node.exe", str((avatar / "src" / "server.js").resolve())]
+    assert cmd.env["AVATAR_HOST"] == "127.0.0.1"
+    assert cmd.env["AVATAR_PORT"] == "50030"
+    assert cmd.env.get("ANIMUS_HOST") is None
 
     with pytest.raises(LaunchError):
         build_launch_command(

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-DEFAULT_PORTS = {"wake": 50020, "asr": 50010, "llm": 7788, "tts": 50000}
+DEFAULT_PORTS = {"wake": 50020, "asr": 50010, "llm": 7788, "tts": 50000, "avatar": 50030}
 DEFAULT_HOST = "127.0.0.1"
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
 
@@ -60,6 +60,12 @@ LAUNCH_SPECS: dict[tuple[str, str], LaunchSpec] = {
         project_hint="CosyVoice 仓库根目录（包含 local/start-webui.ps1）",
         host_supported=False,
         process_pattern=r"webui\.py",
+    ),
+    ("avatar", "avatar"): LaunchSpec(
+        mode="node",
+        marker="src/server.js",
+        project_hint="Avatar 仓库根目录（包含 src/server.js）",
+        process_pattern=r"src[\\/]server\.js",
     ),
 }
 
@@ -247,8 +253,11 @@ def build_launch_command(role: str, module: dict[str, Any]) -> LaunchCommand:
     env = os.environ.copy()
     if spec.mode == "node":
         node = _find_node(str(launch.get("runtime_path") or ""))
-        env["ANIMUS_HOST"] = host
-        env["ANIMUS_PORT"] = str(port)
+        env_prefix = {"llm": "ANIMUS", "avatar": "AVATAR"}.get(role)
+        if not env_prefix:
+            raise LaunchError("No Node launch recipe was found for this module")
+        env[f"{env_prefix}_HOST"] = host
+        env[f"{env_prefix}_PORT"] = str(port)
         command = [node, str(marker)]
         return LaunchCommand(command=command, cwd=str(project), env=env, host_supported=spec.host_supported)
 

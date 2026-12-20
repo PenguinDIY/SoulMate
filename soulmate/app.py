@@ -66,7 +66,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
 
     app = FastAPI(
         title="SoulMate",
-        description="Modular soulmate: KWS -> ASR -> Animus -> CosyVoice.",
+        description="Modular soulmate: KWS -> ASR -> Animus -> CosyVoice, with an optional Avatar display.",
         version=__version__,
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",

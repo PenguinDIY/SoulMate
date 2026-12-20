@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
+import inspect
 import json
 import logging
 import random
@@ -43,6 +45,24 @@ _ANNOUNCEMENT_TTS_TIMEOUT = 15.0
 _ANNOUNCEMENT_RETRY_WINDOW = 120.0
 _ANNOUNCEMENT_MAX_ATTEMPTS = 10
 _ANNOUNCEMENT_RETENTION = 100
+_AVATAR_STARTUP_WAIT = 10.0
+_AVATAR_SERVICE_WAIT = 6.0
+_AVATAR_COMMAND_GRACE = 20.0
+
+
+def _call_kwargs(method: Any, **candidates: Any) -> dict[str, Any]:
+    """Only pass optional TTS arguments to adapters whose methods declare them."""
+    try:
+        signature = inspect.signature(method)
+    except (TypeError, ValueError):
+        return {}
+    parameters = signature.parameters
+    accepts_kwargs = any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+    return {
+        key: value
+        for key, value in candidates.items()
+        if value is not None and (accepts_kwargs or key in parameters)
+    }
 
 
 def _now() -> str:
@@ -130,6 +150,8 @@ class PipelineManager:
         self._announcement_lock = asyncio.Lock()
         self._service_stop_emitted = False
         self._auto_launch_results: list[dict[str, Any]] = []
+        self._avatar_startup_wait = _AVATAR_STARTUP_WAIT
+        self._avatar_service_wait = _AVATAR_SERVICE_WAIT
         self._load_runs()
         for stale in self.audio_dir.glob("announce-*.wav"):
             stale.unlink(missing_ok=True)
@@ -755,6 +777,193 @@ class PipelineManager:
                 )
         return {**result, **restart}
 
+    def _avatar_module_active(self) -> bool:
+        module = (self._config.get("modules") or {}).get("avatar") or {}
+        adapter = self._adapters.get("avatar")
+        return bool(
+            module.get("enabled")
+            and adapter is not None
+            and getattr(adapter, "kind", "") == "avatar"
+        )
+
+    async def _wait_for_avatar_service(self, *, startup: bool = False) -> bool:
+        """Return True when the Avatar service is reachable.
+
+        During service startup the local launcher may have just spawned the
+        process, so give it a short grace period before falling back to the
+        regular host-speaker announcement.
+        """
+        if not self._avatar_module_active():
+            return False
+        adapter = self._adapters.get("avatar")
+        try:
+            health = await adapter.health()
+        except Exception:  # noqa: BLE001
+            health = None
+        if health is not None and health.ok:
+            return True
+        if not startup:
+            return False
+        launch = next(
+            (item for item in self._auto_launch_results if item.get("role") == "avatar"),
+            None,
+        )
+        if str((launch or {}).get("state") or "") not in ("launched", "already_running"):
+            return False
+        deadline = time.monotonic() + max(0.0, self._avatar_service_wait)
+        while time.monotonic() < deadline and not self._shutdown:
+            await asyncio.sleep(0.25)
+            try:
+                health = await adapter.health()
+            except Exception:  # noqa: BLE001
+                health = None
+            if health is not None and health.ok:
+                return True
+        return False
+
+    async def _avatar_display_ready(self) -> bool:
+        if not self._avatar_module_active():
+            return False
+        adapter = self._adapters.get("avatar")
+        check = getattr(adapter, "display_ready", None)
+        if not callable(check):
+            return False
+        try:
+            return bool(await check())
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not check whether the Avatar display is ready")
+            return False
+
+    async def _tts_voice_choices(self) -> list[str]:
+        modules = self._config.get("modules") or {}
+        tts = self._adapters.get("tts")
+        if not (modules.get("tts") or {}).get("enabled") or tts is None:
+            return []
+        voices: list[str] = []
+        list_voices = getattr(tts, "voices", None)
+        if callable(list_voices):
+            try:
+                listed = await list_voices()
+            except Exception:  # noqa: BLE001
+                listed = []
+            if isinstance(listed, list):
+                voices = [str(item) for item in listed if str(item).strip()]
+        options = getattr(tts, "options", None)
+        configured = str(options.get("voice") or "").strip() if isinstance(options, dict) else ""
+        if configured and configured not in voices:
+            voices.append(configured)
+        return voices
+
+    async def _avatar_chat_context(self) -> dict[str, Any] | None:
+        """Build the avatar capability object passed to avatar-aware LLM adapters."""
+        if not self._avatar_module_active():
+            return None
+        adapter = self._adapters.get("avatar")
+        try:
+            health = await adapter.health()
+            if not health.ok:
+                return None
+            capabilities = await adapter.capabilities()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Avatar capabilities unavailable: %s", _error_text(exc))
+            return None
+        raw_actions = capabilities.get("actions") if isinstance(capabilities, dict) else None
+        actions: list[dict[str, str]] = []
+        if isinstance(raw_actions, list):
+            for item in raw_actions:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                kind = str(item.get("type") or "").strip()
+                if not name or kind not in ("expression", "motion"):
+                    continue
+                actions.append(
+                    {
+                        "name": name,
+                        "type": kind,
+                        "description": str(item.get("description") or ""),
+                    }
+                )
+        return {"actions": actions, "voices": await self._tts_voice_choices()}
+
+    async def _play_avatar_announcement(self, record: dict[str, Any]) -> bool | None:
+        """Route a start/stop announcement through the avatar.
+
+        Returns True/False when the avatar path handled playback (including its
+        host-speaker playback and fallback flags), or None when the caller
+        should use the normal local announcement path.
+        """
+        event = str(record.get("event") or "")
+        if event not in ("service_start", "service_stop"):
+            return None
+        if not self._avatar_module_active():
+            return None
+        adapter = self._adapters.get("avatar")
+        audio_path = self._audio_path(str(record.get("audio_file") or ""))
+        if not audio_path.is_file():
+            return None
+        try:
+            audio = audio_path.read_bytes()
+        except OSError:
+            return None
+        audio_b64 = base64.b64encode(audio).decode("ascii")
+        text = str(record.get("text") or "")
+        duration = wav_duration(audio) or 0.0
+        timeout = max(20.0, duration + 20.0)
+
+        if event == "service_start":
+            if not await self._wait_for_avatar_service(startup=True):
+                return None
+            try:
+                enter = await adapter.command(
+                    {"type": "enter", "force": True},
+                    wait=True,
+                    timeout=max(1.0, self._avatar_startup_wait),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Avatar startup enter failed: %s", _error_text(exc))
+                return None
+            if not isinstance(enter, dict) or not enter.get("ok") or str(enter.get("status") or "") != "completed":
+                logger.warning("Avatar startup enter was not acknowledged: %s", _short(str(enter)))
+                return None
+            task = asyncio.create_task(
+                adapter.command(
+                    {"type": "speak", "text": text, "audio": audio_b64, "muted": True},
+                    wait=True,
+                    timeout=timeout,
+                ),
+                name="avatar-service-start-speak",
+            )
+            played = await self._play_record_locally(record)
+            try:
+                result = await task
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Avatar startup speech failed: %s", _error_text(exc))
+            else:
+                if not isinstance(result, dict) or not result.get("ok"):
+                    logger.warning("Avatar startup speech was not acknowledged: %s", _short(str(result)))
+            return played
+
+        if not await self._avatar_display_ready():
+            return None
+        task = asyncio.create_task(
+            adapter.command(
+                {"type": "leave", "text": text, "audio": audio_b64, "muted": True},
+                wait=True,
+                timeout=timeout,
+            ),
+            name="avatar-service-stop-leave",
+        )
+        played = await self._play_record_locally(record)
+        try:
+            result = await task
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Avatar farewell failed: %s", _error_text(exc))
+        else:
+            if not isinstance(result, dict) or not result.get("ok"):
+                logger.warning("Avatar farewell was not acknowledged: %s", _short(str(result)))
+        return played
+
     def _create_announcement(self, event: str) -> dict[str, Any] | None:
         """Queue one random configured phrase for a fixed operation event."""
         rules = [
@@ -850,6 +1059,10 @@ class PipelineManager:
             record["output"] = "browser"
             record["delivered"] = False
             return False
+        if record.get("event") in ("service_start", "service_stop"):
+            handled = await self._play_avatar_announcement(record)
+            if handled is not None:
+                return handled
         return await self._play_record_locally(record)
 
     async def _play_record_locally(self, record: dict[str, Any]) -> bool:
@@ -1220,7 +1433,12 @@ class PipelineManager:
             self._prune_runs()
 
     async def _stream_tts(
-        self, adapter: BaseAdapter, speech_text: str
+        self,
+        adapter: BaseAdapter,
+        speech_text: str,
+        *,
+        voice: str | None = None,
+        speed: float | None = None,
     ) -> tuple[bytes, int, bool, str]:
         """Consume a streaming TTS response and play PCM on the system speaker.
 
@@ -1234,7 +1452,10 @@ class PipelineManager:
         player = None
         playback_error = ""
         block = 2  # PCM_S16LE mono
-        stream = adapter.synth_stream(speech_text)
+        stream = adapter.synth_stream(
+            speech_text,
+            **_call_kwargs(adapter.synth_stream, voice=voice, speed=speed),
+        )
         close_stream = getattr(stream, "aclose", None)
         try:
             async for chunk in stream:
@@ -1361,8 +1582,18 @@ class PipelineManager:
         def on_delta(text: str) -> None:
             run["partial_reply"] = str(run.get("partial_reply") or "") + str(text)
 
+        llm_adapter = adapters["llm"]
+        avatar_context: dict[str, Any] | None = None
+        if getattr(llm_adapter, "supports_avatar_control", False):
+            try:
+                avatar_context = await self._avatar_chat_context()
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not prepare Avatar capabilities for the LLM")
+        chat_kwargs: dict[str, Any] = {"on_delta": on_delta}
+        if avatar_context is not None:
+            chat_kwargs["avatar"] = avatar_context
         try:
-            result = await adapters["llm"].chat(transcript, on_delta=on_delta)
+            result = await llm_adapter.chat(transcript, **chat_kwargs)
         except Exception as exc:  # noqa: BLE001
             raise _StageFailure("llm", _error_text(exc)) from exc
         reply = str(_result_field(result, "content", "") or "").strip()
@@ -1375,6 +1606,38 @@ class PipelineManager:
         run["session_id"] = str(_result_field(result, "session_id", "") or "")
         usage = _result_field(result, "usage", {}) or {}
         run["usage"] = usage if isinstance(usage, dict) else {}
+
+        raw_avatar = _result_field(result, "avatar", {}) or {}
+        speech_override = ""
+        voice_override = ""
+        speed_override: float | None = None
+        actions: list[dict[str, str]] = []
+        if isinstance(raw_avatar, dict):
+            raw_speech = raw_avatar.get("speech")
+            if isinstance(raw_speech, dict):
+                speech_override = str(raw_speech.get("text") or "").strip()
+                voice_override = str(raw_speech.get("voice") or "").strip()
+                raw_speed = raw_speech.get("speed")
+                if isinstance(raw_speed, (int, float)) and not isinstance(raw_speed, bool):
+                    speed_override = max(0.5, min(2.0, float(raw_speed)))
+            raw_actions = raw_avatar.get("actions")
+            if isinstance(raw_actions, list):
+                for item in raw_actions:
+                    if not isinstance(item, dict):
+                        continue
+                    kind = str(item.get("type") or "").strip()
+                    name = str(item.get("name") or "").strip()
+                    if kind in ("expression", "motion") and name:
+                        actions.append({"type": kind, "name": name})
+        if actions or speech_override or voice_override or speed_override is not None:
+            avatar_record: dict[str, Any] = {"actions": actions}
+            if speech_override:
+                avatar_record["speech_text"] = speech_override
+            if voice_override:
+                avatar_record["voice"] = voice_override
+            if speed_override is not None:
+                avatar_record["speed"] = speed_override
+            run["avatar"] = avatar_record
         self._finish_stage(run, "llm", run["model"] or "LLM")
 
         self._start_stage(run, "tts")
@@ -1382,11 +1645,27 @@ class PipelineManager:
             raise _StageFailure("tts", "TTS module is disabled")
         pipeline = self._config["pipeline"]
         playback_mode = str(pipeline.get("tts_playback") or "system").strip().lower()
-        speech_text = clean_for_speech(reply) if pipeline.get("clean_tts_text") else reply
+        clean_speech = bool(pipeline.get("clean_tts_text"))
+        speech_source = speech_override or reply
+        speech_text = clean_for_speech(speech_source) if clean_speech else speech_source
+        if not speech_text:
+            speech_text = clean_for_speech(reply) if clean_speech else reply
         if not speech_text:
             speech_text = reply
         run["reply_for_speech"] = speech_text
         tts_adapter = adapters["tts"]
+
+        avatar_active = False
+        avatar_adapter = adapters.get("avatar")
+        if modules.get("avatar", {}).get("enabled") and getattr(avatar_adapter, "kind", "") == "avatar":
+            try:
+                avatar_active = await self._avatar_display_ready()
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not check the Avatar display")
+                avatar_active = False
+        if avatar_active:
+            run["avatar_active"] = True
+
         stream_method = getattr(tts_adapter, "synth_stream", None)
         audio = b""
         stream_used = False
@@ -1396,10 +1675,14 @@ class PipelineManager:
             playback_mode == "system"
             and bool(pipeline.get("tts_streaming", True))
             and callable(stream_method)
+            and not avatar_active
         ):
             try:
                 pcm, sample_rate, played_system, playback_error = await self._stream_tts(
-                    tts_adapter, speech_text
+                    tts_adapter,
+                    speech_text,
+                    voice=voice_override or None,
+                    speed=speed_override,
                 )
                 audio = wav_from_pcm(pcm, sample_rate)
                 stream_used = True
@@ -1412,8 +1695,13 @@ class PipelineManager:
                 played_system = False
                 playback_error = ""
         if not audio:
+            synth_kwargs = _call_kwargs(
+                tts_adapter.synth,
+                voice=voice_override or None,
+                speed=speed_override,
+            )
             try:
-                result = await tts_adapter.synth(speech_text)
+                result = await tts_adapter.synth(speech_text, **synth_kwargs)
             except Exception as exc:  # noqa: BLE001
                 raise _StageFailure("tts", _error_text(exc)) from exc
             audio = _result_field(result, "audio", b"")
@@ -1428,7 +1716,47 @@ class PipelineManager:
             raise _StageFailure("tts", _error_text(exc)) from exc
         run["output_file"] = output_file
         run["output_audio_url"] = f"/api/runs/{run['id']}/audio"
-        if playback_mode == "system" and not stream_used:
+        avatar_played_audio = False
+        if avatar_active:
+            payload: dict[str, Any] = {
+                "type": "speak",
+                "text": speech_text,
+                "audio": base64.b64encode(bytes(audio)).decode("ascii"),
+                "muted": playback_mode != "browser",
+            }
+            if actions:
+                payload["actions"] = actions
+            duration = wav_duration(bytes(audio)) or 0.0
+            command_wait = max(20.0, duration + 20.0)
+            speak_task = asyncio.create_task(
+                avatar_adapter.command(payload, wait=True, timeout=command_wait),
+                name=f"avatar-speak-{run['id']}",
+            )
+            if playback_mode == "system":
+                try:
+                    await asyncio.to_thread(play_wav_file, output_path, wait=True)
+                    played_system = True
+                except Exception as exc:  # noqa: BLE001
+                    played_system = False
+                    playback_error = _error_text(exc)
+                    logger.warning("System audio playback failed: %s", exc)
+            avatar_result: dict[str, Any] | None = None
+            try:
+                avatar_result = await speak_task
+            except Exception as exc:  # noqa: BLE001
+                run["avatar_error"] = _error_text(exc)
+                logger.warning("Avatar speech command failed: %s", exc)
+            else:
+                if not isinstance(avatar_result, dict) or not avatar_result.get("ok"):
+                    run["avatar_error"] = _short(str(avatar_result))
+                    logger.warning("Avatar speech command was not acknowledged: %s", avatar_result)
+            if (
+                playback_mode == "browser"
+                and isinstance(avatar_result, dict)
+                and avatar_result.get("ok")
+            ):
+                avatar_played_audio = True
+        elif playback_mode == "system" and not stream_used:
             try:
                 await asyncio.to_thread(play_wav_file, output_path, wait=True)
                 played_system = True
@@ -1436,7 +1764,11 @@ class PipelineManager:
                 played_system = False
                 playback_error = _error_text(exc)
                 logger.warning("System audio playback failed: %s", exc)
-        run["audio_output"] = "system" if played_system else "browser"
+
+        if avatar_played_audio:
+            run["audio_output"] = "avatar"
+        else:
+            run["audio_output"] = "system" if played_system else "browser"
         if playback_error:
             run["playback_error"] = playback_error
         else:

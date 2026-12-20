@@ -50,6 +50,7 @@ class AnimusAdapter(BaseAdapter):
     description = "Animus kernel HTTP API with SSE streaming, personas and long-term memory."
     default_base_url = "http://127.0.0.1:7788"
     supports_remote = True
+    supports_avatar_control = True
 
     @classmethod
     def option_fields(cls) -> list[OptionField]:
@@ -92,17 +93,26 @@ class AnimusAdapter(BaseAdapter):
             return str(sessions[0].get("id") or "")
         return ""
 
-    async def chat(self, message: str, *, on_delta: Callable[[str], None] | None = None) -> LLMResult:
+    async def chat(
+        self,
+        message: str,
+        *,
+        on_delta: Callable[[str], None] | None = None,
+        avatar: dict[str, Any] | None = None,
+    ) -> LLMResult:
         session_id = ""
         if str(self.options.get("session_mode") or "latest") == "latest":
             session_id = await self._latest_session_id()
         payload: dict[str, Any] = {"message": message}
         if session_id:
             payload["sessionId"] = session_id
+        if avatar:
+            payload["avatar"] = avatar
         content = ""
         reasoning = ""
         meta: dict[str, Any] = {}
         done: dict[str, Any] = {}
+        avatar_events: list[dict[str, Any]] = []
         try:
             async with self.client().stream(
                 "POST",
@@ -131,6 +141,8 @@ class AnimusAdapter(BaseAdapter):
                         reasoning += str(parsed.get("text") or "")
                     elif event == "done":
                         done = parsed
+                    elif event == "avatar":
+                        avatar_events.append(parsed)
                     elif event == "error":
                         raise AdapterError(str(parsed.get("message") or "Animus chat failed"))
                     elif event in ("state", "memory"):
@@ -141,6 +153,21 @@ class AnimusAdapter(BaseAdapter):
             raise AdapterError(f"Animus chat request failed: {type(exc).__name__}: {_short(str(exc))}") from exc
         final_content = content or str(done.get("content") or "")
         usage = done.get("usage") if isinstance(done.get("usage"), dict) else {}
+        avatar_plan: dict[str, Any] = {}
+        if isinstance(done.get("avatar"), dict):
+            avatar_plan = dict(done["avatar"])
+        elif avatar_events:
+            speech: dict[str, Any] = {}
+            actions: list[Any] = []
+            for event in avatar_events:
+                if isinstance(event.get("speech"), dict):
+                    speech.update(event["speech"])
+                if isinstance(event.get("actions"), list):
+                    actions.extend(event["actions"])
+            if speech:
+                avatar_plan["speech"] = speech
+            if actions:
+                avatar_plan["actions"] = actions
         return LLMResult(
             content=final_content,
             model=str(done.get("model") or meta.get("model") or ""),
@@ -149,6 +176,7 @@ class AnimusAdapter(BaseAdapter):
             reasoning=reasoning,
             usage=usage or {},
             meta=meta,
+            avatar=avatar_plan,
         )
 
     async def remote_state(self) -> dict[str, Any]:
