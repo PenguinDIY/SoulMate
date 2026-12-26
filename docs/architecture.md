@@ -82,12 +82,12 @@ Avatar 是唯一一个不属于每轮语音请求必经阶段的角色：它在 
 
 ## 本地模块启动
 
-模块配置除适配器 `kind`、`base_url`、`options` 外还有一个 `launch` 对象：`project_path`、`host`、`port`、`runtime_path`。`launcher.LAUNCH_SPECS` 为 `wake/kws`、`asr/asr`、`llm/animus`、`tts/cosyvoice`、`avatar/avatar` 五种本地 kind 声明项目标记文件、启动模式、路径提示和 `process_pattern`（分别匹配 `kws.server`、`app.server`、`src/server.js`、`webui.py`、`src/server.js`）；`build_launch_command()` 校验项目目录、标记文件、绑定地址和运行时，并生成具体命令：
+模块配置除适配器 `kind`、`base_url`、`options` 外还有一个 `launch` 对象：`project_path`、`host`、`port`、`runtime_path`。`launcher.LAUNCH_SPECS` 为 `wake/kws`、`asr/asr`、`llm/animus`、`tts/cosyvoice`、`avatar/avatar` 五种本地 kind 声明项目标记文件、启动模式、路径提示和 `process_pattern`（分别匹配 `kws.server`、`app.server`、`src/server.js`、`local/runtime.py` 或 `webui.py`、`src/server.js`）；`build_launch_command()` 校验项目目录、标记文件、绑定地址和运行时，并生成具体命令：
 
 - KWS：PowerShell `scripts/start-kws.ps1 -HostAddress <host> -Port <port> -NoBrowser`；
 - ASR：PowerShell `scripts/start-asr.ps1 -HostAddress <host> -Port <port>`；
 - Animus：执行 `<runtime_path>/node src/server.js`，并用环境变量 `ANIMUS_HOST` / `ANIMUS_PORT` 设置绑定地址；`runtime_path` 留空时从 `PATH` 和常见安装目录查找 `node`；
-- CosyVoice：PowerShell `local/start-webui.ps1 -Port <port>`。上游脚本固定监听 `0.0.0.0`，`host` 只用于生成访问地址；
+- CosyVoice：PowerShell `local/start-runtime.ps1 -Port <port>`，仅在脚本不存在时使用旧 `local/start-webui.ps1`；停服匹配脚本入口，已配置项目时使用完整路径，不因共享 Python 环境误匹配 Studio；
 - Avatar：与 Animus 相同，执行 `<runtime_path>/node src/server.js`，用环境变量 `AVATAR_HOST` / `AVATAR_PORT` 设置绑定地址。
 
 `POST /api/modules/{role}/launch` 调用 `PipelineManager.launch_local_module()`，再交给 `launcher.launch_module()`。模块进程以脱离 SoulMate 生命周期的独立方式启动（Windows 使用 `CREATE_NO_WINDOW + CREATE_NEW_PROCESS_GROUP`，并在允许时尝试 `CREATE_BREAKAWAY_FROM_JOB` 脱离调用方的 job；POSIX 使用 `start_new_session`），stdout/stderr 直接重定向到 `data/logs/<role>.log`，不使用管道；SoulMate 只短暂持有 `Popen` 句柄并启动 daemon 线程回收退出状态，不会在 SoulMate 退出或配置热切换时主动终止它们。接口短暂等待后返回 `state`（`running`/`exited`）、PID、退出码、日志路径和日志尾部。`openai_*` 和 `manual` kind 不可本地启动。
@@ -95,6 +95,8 @@ Avatar 是唯一一个不属于每轮语音请求必经阶段的角色：它在 
 `POST /api/modules/start-all` 与 `stop-all` 分别调用 `PipelineManager.start_all_local_modules()` / `stop_all_local_modules()`，按 `ROLE_ORDER` 逐个处理并返回每项 `{role, ok, skipped, message}`（启动成功项还带 `launch`）。关闭时 `stop_local_module()` 要求配置为本机地址，调用 `launcher.find_service_processes(port, spec.process_pattern, project_path)`：只匹配 Python/Node 进程，且必须监听该端口或命令行同时匹配模块特征/项目路径和 `--port`，用于清理重复或残留实例；随后 `stop_local_processes()` 结束进程并返回 PID。不支持本地启动的 kind 会跳过，端口不匹配时不会结束其它服务。启动和关闭仍不保存进程状态，也不会在退出时自动关闭模块。
 
 SoulMate 的 lifespan 在 `manager.start()` 之后、发出 `service_start` 条件播报之前调用 `PipelineManager.auto_launch_local_modules()`（受 `pipeline.auto_launch_modules` 控制，默认 `true`）。该函数按 `ROLE_ORDER` 过滤：未启用、kind 不支持本地启动、`launch.host` 不是本机地址（允许 `127.0.0.1`/`localhost`/`::1`/`0.0.0.0`/`::`）、端口无效、未配置项目路径或项目目录不存在的模块都标记为 `skipped`；通过的模块先用 `_tcp_listening()` 做 0.4 秒 TCP 探测，端口已监听则记为 `already_running`，否则调用与手动启动相同的 `launch_local_module()`。结果保存在 `_auto_launch_results` 并暴露在 `GET /api/status` 的 `auto_launch` 字段。探测只判断端口是否监听，不等待模型加载完成，也不接管已有进程；启动失败不会阻止 SoulMate 继续启动。
+
+`StudioControl` 独立于 `ROLE_ORDER` 和显存/常驻策略。`/api/modules/tts/studio` 系列路由在令牌鉴权之外要求回环客户端及本地 Host，拒绝跨源请求。使用已保存的项目和规范化的回环 Runtime 地址，固定 Studio 端口 `50060`，不接受脚本或地址参数。操作锁和启动进程句柄防止重复拉起。面板主动打开时轮询状态，收到就绪结果后导航一次；旧 Full 返回原页面。关闭前核对健康响应的模式、Runtime 地址、忙碌状态和监听进程的项目入口，仅向本机 Studio 发送带 `X-SoulMate-Control: 1`、无 Origin 的 `POST /api/shutdown`；禁用环境代理及跳转，不按端口强杀。
 
 `POST /api/shutdown` 读取 `app.state.request_shutdown` 回调（由 `__main__.py` 注入 `setattr(server, "should_exit", True)`），延迟约 0.3 秒触发 Uvicorn 退出；退出时 `SoulMateServer.shutdown()` 在关闭连接前播放退出条件语句。没有该回调的宿主机（例如测试客户端或未接入的其它 ASGI 宿主）返回 400。
 

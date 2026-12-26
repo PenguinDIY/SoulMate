@@ -176,7 +176,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 ### CosyVoice（语音合成）
 
-使用前必须先在 **CosyVoice 自身 WebUI 保存至少一个音色**；SoulMate 不提供创建音色的接口。选项：`voice`（已保存音色名；留空则自动使用 `/api/voices` 返回的第一个音色，没有保存音色时 TTS 阶段失败并提示先保存）、`speed`（默认 `1.0`，`0.5`–`2.0`）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。健康检查/音色列表使用 `/api/health`、`/api/voices`。
+先在 **CosyVoice Studio 或旧版 WebUI 保存至少一个音色**；SoulMate 不提供创建音色的接口。
+
+1. 在「模块管理 → 合成」保存 CosyVoice 仓库根目录和本机 HTTP 地址（默认 `http://127.0.0.1:50000`，可改端口，须与启动端口一致）。启动合成服务，等待 Runtime 就绪。只有旧项目缺少 `local/start-runtime.ps1` 时才回退 Full；已在运行的 Full 可直接点「打开 WebUI」。
+2. 从本机回环地址进入面板，点「打开 Studio」。首次打开会从同一项目执行 `local/start-studio.ps1 -Port 50060 -RuntimeUrl http://127.0.0.1:50000 -IdleSeconds 600`，面板在新标签页等待就绪。已启动时复用；闲置 10 分钟自动关闭默认开启，取消勾选后下次启动传 `0`，不会立即改变运行中的进程。Studio 不参与五模块自动启动、一键启停或退出策略，关闭它不影响合成。
+3. 保存音色后回到卡片，点「刷新音色」和对应的「试听」，仅在当前浏览器播放，不修改默认音色。要长期使用该音色，前往「语音输出」保存。
+4. 关闭时 Studio 忙会返回 409，稍后再试。若端口已被其他服务占用、项目不匹配或无法确认监听进程，面板不会强制结束进程。检查已保存路径、`50060` 和 `data/logs/studio.log`；Windows 需能读取监听进程命令行，其他平台需 `lsof`、`ps`。
+
+选项：`voice`（已保存音色名；留空则自动使用 `/api/voices` 返回的第一个音色，没有保存音色时 TTS 阶段失败并提示先保存）、`speed`（默认 `1.0`，`0.5`–`2.0`）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。健康检查/音色列表使用 `/api/health`、`/api/voices`。
 
 - **边生成边说**：在「语音输出」选择系统播放并打开此项，保存后生效。仅适用于 Animus 对话，默认关闭。收到正文完整句子即可合成和播放，尾句等最终回复，最多 32 段。前面的话一旦播放就无法撤回；若服务改写了已提交的前缀，本轮停止，不重播。此模式不请求表演时间线、额外动作或动态音色/语速，仍可按句同步 Avatar 口型。条件语句不受影响。
 - **表演时间线**：关闭「边生成边说」并保持 `tts_timeline=true` 可保留 Animus 的语义分段、动作和语音参数。收到最终 `done` 即可开始处理，不必等记忆总结。同步 Avatar 时每段发送一份完整 WAV，系统播放时形象静音；浏览器模式由就绪的 Avatar 播放，否则由面板播放合并录音。
@@ -259,7 +266,7 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 | `wake` / `kws` | KWS 仓库根目录 | `scripts/start-kws.ps1 -HostAddress <ip> -Port <port> -NoBrowser` |
 | `asr` / `asr` | ASR 仓库根目录 | `scripts/start-asr.ps1 -HostAddress <ip> -Port <port>` |
 | `llm` / `animus` | Animus 仓库根目录 | `node src/server.js`，通过 `ANIMUS_HOST` / `ANIMUS_PORT` 设置绑定地址 |
-| `tts` / `cosyvoice` | CosyVoice 仓库根目录 | `local/start-webui.ps1 -Port <port>` |
+| `tts` / `cosyvoice` | CosyVoice 仓库根目录 | `local/start-runtime.ps1 -Port <port>`；旧项目回退 `local/start-webui.ps1` |
 | `avatar` / `avatar` | Avatar 仓库根目录（包含 `src/server.js`） | `node src/server.js`，通过 `AVATAR_HOST` / `AVATAR_PORT` 设置绑定地址 |
 
 每个模块的 `launch` 配置包含：
@@ -280,7 +287,7 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 
 **显存联动**：`POST /api/voice/memory` 接收 `{"action":"offload"}` 或 `{"action":"load"}`，面板也提供对应按钮。按 ASR、TTS 顺序执行且不触发播报；不支持的服务和固定 CPU 后端跳过。`pipeline.asr_game_guard` 默认关闭，开启后主控每 3 秒读取本机 CosyVoice 的游戏保护状态，联动暂停原本在显卡上的 ASR 并在游戏结束后恢复。ASR 暂停时转写返回 503。主控异常退出后若仍暂停，可在识别卡片手动加载。ONNX Runtime 显存不能由 PyTorch 统计。
 
-在“模块管理 → 本地服务管理”点击“启动”时，面板会先保存当前模块配置，然后以**独立进程**拉起该项目；启动输出写入 `data/logs/<role>.log`。启动后用“测试连接”或模块状态查看服务是否就绪，必要时直接查看日志文件。顶部“一键启动”会优先调度合成、ASR，并行启动五个可本地启动的项目，跳过 `openai_*` / `manual` 等不支持本地的适配器，并用顶部显示约 3 秒的消息汇总每个模块的结果；“一键关闭”会按模块配置的端口和对应的命令行特征（如 `kws.server`、`app.server`、`src/server.js`、`webui.py`）查找本地进程并结束，同时清理残留的重复实例。停止只匹配本地主机、Python/Node 进程、端口/项目路径特征，不会在端口配置错误时贸然结束其它服务；远程主机上的模块不支持从这里关闭。默认保留模块进程；选择退出策略后仅在正常退出时执行，配置热切换或保存不会自动停止已运行的模块。KWS / ASR / CosyVoice 的启动方式依赖 PowerShell，Animus 与 Avatar 依赖 Node.js；`openai_*` 适配器没有本地项目，不能从这里启动。“关闭”和“重启”只操作当前模块，使用已保存的配置，不会保存页面上的草稿。重启前先校验项目和运行时；模块未运行时直接启动，停止失败或端口仍占用时中止。更换端口前应先关闭旧进程，再保存新端口并启动。CosyVoice 的启动脚本固定监听 `0.0.0.0`，绑定 IP 仅用于同步 Base URL。
+在“模块管理 → 本地服务管理”点击“启动”时，面板会先保存当前模块配置，然后以**独立进程**拉起该项目；启动输出写入 `data/logs/<role>.log`。启动后用“测试连接”或模块状态查看服务是否就绪，必要时直接查看日志文件。顶部“一键启动”会优先调度合成、ASR，并行启动五个可本地启动的项目，跳过 `openai_*` / `manual` 等不支持本地的适配器，并用顶部显示约 3 秒的消息汇总每个模块的结果；“一键关闭”会按模块配置的端口和对应的命令行特征（如 `kws.server`、`app.server`、`src/server.js`、`local/runtime.py` 或 `webui.py`）查找本地进程并结束，同时清理残留的重复实例。停止只匹配本地主机、Python/Node 进程、端口/项目路径特征，不会在端口配置错误时贸然结束其它服务；远程主机上的模块不支持从这里关闭。默认保留模块进程；选择退出策略后仅在正常退出时执行，配置热切换或保存不会自动停止已运行的模块。KWS / ASR / CosyVoice 的启动方式依赖 PowerShell，Animus 与 Avatar 依赖 Node.js；`openai_*` 适配器没有本地项目，不能从这里启动。“关闭”和“重启”只操作当前模块，使用已保存的配置，不会保存页面上的草稿。重启前先校验项目和运行时；模块未运行时直接启动，停止失败或端口仍占用时中止。更换端口前应先关闭旧进程，再保存新端口并启动。新版 CosyVoice Runtime 只监听 `127.0.0.1`，Full 启动脚本仍监听 `0.0.0.0`。
 
 侧栏“退出服务”会先弹出确认框，然后调用 `POST /api/shutdown`；通过 `python -m soulmate` 启动时，面板请求会在约 0.3 秒后让 Uvicorn 退出，并在关闭客户端连接前播放“退出服务”条件语句。若使用其他 ASGI 宿主且未接入关闭回调，接口返回 400 并提示当前启动方式不支持从面板退出。
 
@@ -326,7 +333,10 @@ data/
 | GET | `/api/announcements` | 一次性交付待面板处理的播报，含 `output`、`audio_url` 与失败信息；轮询不会触发合成 |
 | GET | `/api/announcements/{id}/audio` | 条件语句合成出的 WAV |
 | POST | `/api/announcements/{id}/ack` | 页面确认已取得播报音频；关闭服务前会等待此确认 |
-| POST | `/api/announcements/preview` | JSON `{"text": "..."}`，用当前 TTS 合成试听 WAV |
+| POST | `/api/announcements/preview` | JSON `{"text": "..."}`，可带本次试听的 `voice`，用当前 TTS 合成 WAV |
+| GET | `/api/modules/tts/studio` | 本机 Studio 状态；就绪时包含 `idle_seconds`、`busy` 和页面地址 |
+| POST | `/api/modules/tts/studio/open` | 本机启动或复用 Studio，`idle_seconds` 仅接受 `600`（默认）或 `0`；返回 `starting` 时用上面的 GET 等待就绪；旧 Full 返回 WebUI 地址 |
+| POST | `/api/modules/tts/studio/stop` | 本机请求 Studio 正常关闭，忙或身份不匹配时返回 409；不关闭 Runtime 或 Full |
 | POST | `/api/modules/{role}/test` | 立即执行模块健康检查，返回延迟与详情 |
 | GET | `/api/modules/{role}/remote` | 读取远端信息（KWS 内核与阈值、Animus provider/人格/会话、CosyVoice 音色与显存搬运状态、Avatar 展示状态/动作等） |
 | PUT | `/api/modules/wake/remote` | 更新 KWS 的 `speaker_threshold`、`wake_threshold`、`auto_transcribe` |

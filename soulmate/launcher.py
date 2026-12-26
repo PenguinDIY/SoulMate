@@ -56,10 +56,10 @@ LAUNCH_SPECS: dict[tuple[str, str], LaunchSpec] = {
     ),
     ("tts", "cosyvoice"): LaunchSpec(
         mode="powershell",
-        marker="local/start-webui.ps1",
-        project_hint="CosyVoice 仓库根目录（包含 local/start-webui.ps1）",
+        marker="local/start-runtime.ps1",
+        project_hint="CosyVoice 仓库根目录（local/start-runtime.ps1，旧版 start-webui.ps1）",
         host_supported=False,
-        process_pattern=r"webui\.py",
+        process_pattern=r'''(?:^|[\s"'\\/])(?:local[\\/]runtime|webui)\.py(?=[\s"']|$)''',
     ),
     ("avatar", "avatar"): LaunchSpec(
         mode="node",
@@ -231,6 +231,27 @@ def _find_node(runtime_path: str) -> str:
     )
 
 
+def _powershell_script(marker: Path) -> list[str]:
+    command = [_find_powershell(), "-NoProfile"]
+    if os.name == "nt":
+        command += ["-ExecutionPolicy", "Bypass"]
+    return command + ["-File", str(marker)]
+
+
+STUDIO_PORT = 50060
+
+
+def build_studio_command(module: dict[str, Any], runtime_url: str, idle_seconds: int) -> LaunchCommand:
+    project = _resolve_project(module)
+    marker = project / "local/start-studio.ps1"
+    if not marker.is_file() or not marker.resolve().is_relative_to(project):
+        raise LaunchError("请在已保存的 CosyVoice 项目中检查 local/start-studio.ps1")
+    command = _powershell_script(marker) + [
+        "-Port", str(STUDIO_PORT), "-RuntimeUrl", runtime_url, "-IdleSeconds", str(idle_seconds),
+    ]
+    return LaunchCommand(command, str(project), os.environ.copy(), host_supported=False)
+
+
 def build_launch_command(role: str, module: dict[str, Any]) -> LaunchCommand:
     """Translate a module configuration into a concrete launch command."""
     kind = str(module.get("kind") or "")
@@ -240,6 +261,9 @@ def build_launch_command(role: str, module: dict[str, Any]) -> LaunchCommand:
 
     project = _resolve_project(module)
     marker = project / spec.marker
+    if role == "tts" and not marker.exists():
+        # Only old projects use Full; a broken Runtime must not silently start Full.
+        marker = project / "local/start-webui.ps1"
     if not marker.is_file():
         raise LaunchError(f"Project path does not look like this module: missing {spec.marker}")
 
@@ -261,11 +285,7 @@ def build_launch_command(role: str, module: dict[str, Any]) -> LaunchCommand:
         command = [node, str(marker)]
         return LaunchCommand(command=command, cwd=str(project), env=env, host_supported=spec.host_supported)
 
-    powershell = _find_powershell()
-    command = [powershell, "-NoProfile"]
-    if os.name == "nt":
-        command += ["-ExecutionPolicy", "Bypass"]
-    command += ["-File", str(marker)]
+    command = _powershell_script(marker)
     if role == "wake":
         command += ["-HostAddress", host, "-Port", str(port), "-NoBrowser"]
     elif role == "asr":
@@ -329,8 +349,20 @@ def _ps_literal(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def cosyvoice_process_pattern(project_path: str, *, studio: bool = False) -> str:
+    """Anchor absolute entry points to the saved checkout, not just its Python executable."""
+    if not project_path:
+        if studio:
+            raise LaunchError("请先保存本机 CosyVoice 项目路径")
+        return LAUNCH_SPECS["tts", "cosyvoice"].process_pattern
+    project = _resolve_path(project_path, "Project path")
+    root = re.escape(project.as_posix().rstrip("/")).replace("/", r"[\\/]")
+    entry = r"local[\\/]studio" if studio else r"(?:local[\\/]runtime|webui)"
+    return rf'''(?:^|[\s"']){root}[\\/]{entry}\.py(?=[\s"']|$)'''
+
+
 def find_service_processes(
-    port: int, pattern: str, project_path: str = ""
+    port: int, pattern: str, project_path: str = "", *, listeners_only: bool = False
 ) -> list[int]:
     """Find local service processes listening on *port* or bound to it.
 
@@ -360,13 +392,16 @@ def find_service_processes(
             "if ($proc -and $proc.Name -match 'python|node' -and "
             "($proc.CommandLine -match $pattern -or ($project -and $proc.CommandLine -like ('*' + $project + '*')))) "
             "{ $pids += [int]$pidValue } }; "
-            "$owned = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { "
-            "$_.Name -match 'python|node' -and "
-            "($_.CommandLine -match $pattern -or ($project -and $_.CommandLine -like ('*' + $project + '*'))) -and "
-            f"$_.CommandLine -match '(^|\\s)--port\\s+{port}(\\s|$)' }}; "
-            "foreach ($proc in $owned) { $pids += [int]$proc.ProcessId }; "
-            "$pids | Sort-Object -Unique"
         )
+        if not listeners_only:
+            script += (
+                "$owned = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { "
+                "$_.Name -match 'python|node' -and "
+                "($_.CommandLine -match $pattern -or ($project -and $_.CommandLine -like ('*' + $project + '*'))) -and "
+                f"$_.CommandLine -match '(^|\\s)--port\\s+{port}(\\s|$)' }}; "
+                "foreach ($proc in $owned) { $pids += [int]$proc.ProcessId }; "
+            )
+        script += "$pids | Sort-Object -Unique"
         _, output = _run_output([powershell, "-NoProfile", "-Command", script])
         return _parse_pids(output)
     candidates: list[str] = []
@@ -392,7 +427,7 @@ def find_service_processes(
             matches = re.search(pattern, parts[2]) is not None or (
                 bool(project) and project in parts[2]
             )
-            if matches and re.search(rf"(^|\s)--port\s+{port}(\s|$)", parts[2]):
+            if not listeners_only and matches and re.search(rf"(^|\s)--port\s+{port}(\s|$)", parts[2]):
                 pids.add(pid)
     for value in candidates:
         if not value.isdigit():

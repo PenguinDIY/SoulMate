@@ -40,6 +40,7 @@ from .resources import ResourceManager
 from .launcher import (
     LaunchError,
     build_launch_command,
+    cosyvoice_process_pattern,
     find_kws_processes,
     find_service_processes,
     launch_module,
@@ -525,6 +526,10 @@ class PipelineManager:
 
     def launch_local_module(self, role: str) -> dict[str, Any]:
         with self._process_operation(role) as module:
+            if role == "tts" and module.get("kind") == "cosyvoice":
+                port = module["launch"]["port"]
+                if _tcp_listening("127.0.0.1", port):
+                    raise LaunchError(f"本机端口 {port} 已占用，未重复启动 CosyVoice")
             return launch_module(role, module, self.data_dir / "logs",
                                  on_started=lambda proc: self.resources.remember(role, proc))
 
@@ -563,9 +568,12 @@ class PipelineManager:
         port = int(launch.get("port") or 0)
         if port < 1 or port > 65535:
             raise LaunchError("Module launch port is not configured correctly")
-        pids = find_service_processes(
-            port, spec.process_pattern, str(launch.get("project_path") or "")
-        )
+        project = str(launch.get("project_path") or "")
+        if role == "tts":
+            # Studio shares the same checkout and interpreter. Never match on the directory alone.
+            pids = find_service_processes(port, cosyvoice_process_pattern(project))
+        else:
+            pids = find_service_processes(port, spec.process_pattern, project)
         if not pids:
             return {
                 "role": role,
@@ -1243,7 +1251,7 @@ class PipelineManager:
             removed = self._announcements.pop(index)
             self._remove_announcement_files(removed)
 
-    async def _synthesize_announcement_audio(self, text: str) -> bytes:
+    async def _synthesize_announcement_audio(self, text: str, *, voice: str | None = None) -> bytes:
         modules = self._config["modules"]
         if not modules["tts"].get("enabled"):
             raise ValueError("TTS module is disabled")
@@ -1251,7 +1259,7 @@ class PipelineManager:
         if adapter is None:
             raise ValueError("TTS adapter is not available")
         try:
-            return await self._synthesize_speech_audio(adapter, text, timeout=_ANNOUNCEMENT_TTS_TIMEOUT)
+            return await self._synthesize_speech_audio(adapter, text, voice=voice, timeout=_ANNOUNCEMENT_TTS_TIMEOUT)
         except _StageFailure as exc:
             raise ValueError(exc.message) from exc
 
@@ -1312,7 +1320,9 @@ class PipelineManager:
                 return None
         return None
 
-    async def preview_announcement(self, text: str) -> bytes:
+    async def preview_announcement(self, text: str, *, voice: str | None = None) -> bytes:
+        if voice is not None and (not isinstance(voice, str) or not voice.strip() or len(voice) > 256):
+            raise ValueError("试听音色必须为非空名称，最长 256 个字符")
         value = str(text or "").strip()
         if not value:
             raise ValueError("Phrase text is empty")
@@ -1321,9 +1331,9 @@ class PipelineManager:
         async with self._speech_lock:
             lines = self._phrase_lines(value)
             if len(lines) == 1:
-                return await self._synthesize_announcement_audio(lines[0])
+                return await self._synthesize_announcement_audio(lines[0], voice=voice)
             # Preview mirrors the event's phrasing but only the requesting page plays it.
-            clips = [await self._synthesize_announcement_audio(line) for line in lines]
+            clips = [await self._synthesize_announcement_audio(line, voice=voice) for line in lines]
             try:
                 result = await self._segmented_speech(
                     self._adapters["tts"], None, run={"id": "preview"},

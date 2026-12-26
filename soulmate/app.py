@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from . import __version__
@@ -22,6 +22,7 @@ from .config import SettingsStore
 from .keywords import KeywordSyncError
 from .launcher import LaunchError
 from .pipeline import PipelineManager
+from .studio import StudioControl
 
 logger = logging.getLogger("soulmate.app")
 
@@ -155,6 +156,32 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     @app.get("/api/adapters")
     async def adapters():
         return {"roles": role_metadata()}
+
+    studio = StudioControl(store)
+
+    def check_studio_request(request: Request):
+        local = {"127.0.0.1", "::1"}
+        origin = request.headers.get("origin")
+        if (not request.client or request.client.host not in local or
+                request.url.hostname not in local | {"localhost"} or
+                (origin is not None and origin != str(request.base_url).rstrip("/"))):
+            raise HTTPException(403, "请从本机回环地址访问 SoulMate 面板管理 Studio")
+
+    @app.get("/api/modules/tts/studio")
+    async def studio_status(request: Request):
+        check_studio_request(request)
+        return await studio.run("status")
+
+    @app.post("/api/modules/tts/studio/{action}")
+    async def control_studio(request: Request, action: str, payload: dict[str, Any] = Body(default={})):
+        check_studio_request(request)
+        if action not in ("open", "stop"):
+            raise HTTPException(404, "未知 Studio 操作")
+        idle = payload.get("idle_seconds", 600)
+        if (set(payload) - ({"idle_seconds"} if action == "open" else set()) or
+                type(idle) is not int or idle not in (0, 600)):
+            raise HTTPException(400, "只可在打开时指定 idle_seconds 为 600 或 0")
+        return await studio.run(action, idle)
 
     @app.post("/api/modules/avatar/display")
     async def avatar_display(payload: dict[str, Any] = Body(...)):
@@ -337,7 +364,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     @app.post("/api/announcements/preview")
     async def preview_announcement(payload: dict[str, Any] = Body(...)):
         try:
-            audio = await manager.preview_announcement(str(payload.get("text") or ""))
+            audio = await manager.preview_announcement(str(payload.get("text") or ""), voice=payload.get("voice"))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return Response(content=audio, media_type="audio/wav")

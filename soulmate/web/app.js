@@ -27,7 +27,7 @@
     remoteErrors: {}, moduleLaunch: {}, moduleLaunchErrors: {}, moduleBusy: {}, bulkBusy: false, activeRun: null, activeTimer: null, seenKws: new Set(),
     seenRuns: new Set(), autoplayed: new Set(), mic: null, micTimer: null,
     recording: false, micStart: 0, runsSignature: '', loaded: false, autoPlay: false,
-    offloadBusy: false,
+    offloadBusy: false, editorBusy: false, editorIdle: true, editor: null,
     eventOptions: [], announcementPolling: false, lastAnnouncementAudio: '', lastAnnouncementObjectUrl: ''
   };
   let toastTimer = null;
@@ -323,6 +323,7 @@
       renderAvatarDisplay();
       if (state.view === 'overview') renderOverview();
       if (state.view === 'modules' && state.selectedRole === 'avatar') loadRemote('avatar');
+      if (state.view === 'modules' && state.selectedRole === 'tts' && $('#cosy-editor')) refreshEditor();
     } catch (err) {
       /* keep the last known status */
     }
@@ -966,8 +967,95 @@ function renderModuleTabs() {
     </div>`;
   }
 
+  const editorPath = '/api/modules/tts/studio';
+  let editorRequest = 0;
+
+  function editorHtml() {
+    const info = state.editor || {};
+    const ready = info.state === 'ready';
+    const waiting = state.editorBusy || ['starting', 'stopping'].includes(info.state);
+    const labels = { starting: '启动中…', stopping: '关闭中…', stopped: '未启动', ready: '已就绪' };
+    const health = state.remote.tts?.health;
+    const full = health?.ok && (!health.info?.mode || health.info.mode === 'full');
+    const legacy = full && !ready;
+    const idle = info.idle_seconds ? `闲置 ${info.idle_seconds} 秒后关闭` : '不自动关闭';
+    const note = legacy ? '使用合成服务自带的 WebUI，不启动独立 Studio。' :
+      ready ? `当前${idle}。更改开关需关闭后重新打开。` : '使用已保存的本机项目设置，关闭 Studio 不会关闭合成服务。';
+    return `<div class="remote-title">音色管理 <span class="badge ${ready ? 'ok' : 'muted'}">${legacy ? 'Full' : info.busy ? '使用中' : labels[info.state] || 'Studio'}</span></div>
+      <div class="remote-actions">
+        <button class="btn btn-primary btn-sm" type="button" data-editor="open" ${waiting ? 'disabled' : ''}>${legacy ? '打开 WebUI' : '打开 Studio'}</button>
+        ${legacy ? '' : `<button class="btn btn-ghost btn-sm" type="button" data-editor="stop" ${waiting || !ready || info.busy ? 'disabled' : ''}>关闭 Studio</button>`}
+      </div>
+      ${legacy ? '' : `<label class="check-line"><input type="checkbox" id="editor-idle" ${state.editorIdle ? 'checked' : ''} ${waiting ? 'disabled' : ''}>下次启动时启用闲置 10 分钟自动关闭</label>`}
+      <div class="remote-note" role="status">${esc(note)}</div>
+      ${info.message && !legacy ? `<div class="error-banner">${esc(info.message)}</div>` : ''}`;
+  }
+
+  function updateEditor(info) {
+    state.editor = info;
+    const box = $('#cosy-editor');
+    if (box) box.innerHTML = editorHtml();
+  }
+
+  async function refreshEditor() {
+    if (state.editorBusy) return;
+    const seq = ++editorRequest;
+    try {
+      const info = await request(editorPath);
+      if (seq === editorRequest && JSON.stringify(info) !== JSON.stringify(state.editor)) updateEditor(info);
+    } catch (err) {
+      if (seq === editorRequest) updateEditor({ message: err.message });
+    }
+  }
+
+  async function controlEditor(action) {
+    if (state.editorBusy) return;
+    ++editorRequest;
+    state.editorBusy = true;
+    updateEditor(state.editor);
+    // Reserve a tab on the user gesture. Only navigate it once a verified editor is ready.
+    const tab = action === 'open' ? window.open('about:blank', '_blank') : null;
+    try {
+      if (tab) {
+        tab.opener = null;
+        tab.document.body.textContent = '正在等待 CosyVoice 音色管理服务就绪…';
+      }
+      const body = action === 'open' ? { idle_seconds: state.editorIdle ? 600 : 0 } : {};
+      let info = await request(`${editorPath}/${action}`, { method: 'POST', body });
+      const until = Date.now() + 95000;
+      while (action === 'open' && info.state === 'starting' && Date.now() < until) {
+        updateEditor(info);
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        info = await request(editorPath);
+      }
+      updateEditor(info);
+      if (action === 'open') {
+        if (!info.url) throw new Error(info.message || 'Studio 未就绪，请检查启动日志');
+        if (!tab) throw new Error('请允许此站点打开新标签页，然后再次点击打开');
+        if (!tab.closed) tab.location.replace(info.url);
+      } else {
+        toast(info.state === 'stopping' ? 'Studio 正在关闭' : 'Studio 未运行');
+      }
+    } catch (err) {
+      if (tab && !tab.closed) tab.close();
+      updateEditor({ message: err.message });
+      toast(err.message, 'error');
+    } finally {
+      state.editorBusy = false;
+      updateEditor(state.editor);
+    }
+  }
+
   function remoteVoicesHtml(remote) {
-    return `${remoteOffloadHtml(remote)}<div class="remote-block"><button class="text-btn" type="button" data-view="output">前往语音输出选择音色 →</button></div>`;
+    const voices = (remote.voices || []).filter(v => typeof v === 'string' && v);
+    const error = state.remoteErrors.tts || remote.errors?.join('；');
+    const list = voices.map(v => `<button class="voice-chip" type="button" data-preview-voice="${esc(v)}">▶ 试听 · ${esc(v)}</button>`).join('');
+    return `<div class="remote-block" id="cosy-editor">${editorHtml()}</div>
+      <div class="remote-block">
+        <div class="remote-title">已保存音色 · ${voices.length}<button class="text-btn" type="button" id="editor-refresh">刷新音色</button></div>
+        <div class="voice-chips">${error ? esc(error) : list || (remote.health?.ok ? '请先在音色管理页保存音色，再刷新。' : '合成服务未就绪。')}</div>
+        <button class="text-btn" type="button" data-view="output">前往语音输出选择默认音色 →</button>
+      </div>${remoteOffloadHtml(remote)}`;
   }
 
   async function loadRemote(role) {
@@ -977,7 +1065,10 @@ function renderModuleTabs() {
     } catch (err) {
       state.remoteErrors[role] = err.message;
     }
-    if (state.selectedRole === role) renderRemotePanel();
+    if (state.selectedRole === role) {
+      renderRemotePanel();
+      if (role === 'tts' && $('#cosy-editor')) refreshEditor();
+    }
   }
 
   function renderRemotePanel() {
@@ -1426,7 +1517,8 @@ function renderStudioRecent() {
   async function previewPhrase(button) {
     const row = button.closest('[data-phrase-row]');
     const field = row ? row.querySelector('[data-field="text"]') : null;
-    const text = field ? field.value.trim() : '';
+    const voice = button.dataset.previewVoice;
+    const text = voice ? '你好，很高兴见到你。这是我的声音。' : field?.value.trim();
     if (!text) { toast('先填写要试听的语句', 'error'); if (field) field.focus(); return; }
     const original = button.textContent;
     button.disabled = true;
@@ -1435,7 +1527,7 @@ function renderStudioRecent() {
       const response = await fetch('/api/announcements/preview', {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ text })
+        body: JSON.stringify({ text, voice })
       });
       if (response.status === 401) { openTokenModal('这个 SoulMate 实例需要访问令牌。'); throw new Error('需要访问令牌'); }
       if (!response.ok) {
@@ -1939,7 +2031,11 @@ async function remoteAction(role, payload, successText = '操作已完成') {
       }
       return;
     }
-    const previewBtn = event.target.closest('[data-preview-phrase]');
+    const editor = event.target.closest('[data-editor]');
+    if (editor) { controlEditor(editor.dataset.editor); return; }
+    const refreshVoices = event.target.closest('#editor-refresh');
+    if (refreshVoices) { refreshVoices.disabled = true; loadRemote('tts'); return; }
+    const previewBtn = event.target.closest('[data-preview-phrase], [data-preview-voice]');
     if (previewBtn) { previewPhrase(previewBtn); return; }
     if (event.target.closest('#announcement-replay')) { replayAnnouncement(); return; }
     if (event.target.closest('#announcement-dismiss')) {
@@ -2059,6 +2155,7 @@ async function onSubmit(event) {
     if (target.matches('#pipeline-form select[name="residency"]')) {
       $('#exit-options').hidden = target.value !== 'custom';
     }
+    if (target.id === 'editor-idle') { state.editorIdle = target.checked; return; }
     if (target.matches('#module-form select[name="kind"]')) {
       const role = state.selectedRole;
       captureModuleForm(role);

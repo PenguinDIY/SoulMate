@@ -64,6 +64,7 @@ class CosyVoiceAdapter(BaseAdapter):
                 info = {
                     key: data.get(key)
                     for key in (
+                        "mode",
                         "sample_rate",
                         "startup_ms",
                         "device",
@@ -74,6 +75,8 @@ class CosyVoiceAdapter(BaseAdapter):
                         "offload",
                     )
                 }
+                if data.get("mode") not in (None, "full", "runtime"):
+                    return self._health(False, "error", "不是 CosyVoice 合成服务，请检查端口", info, started)
                 status = str(data.get("status") or "").strip().lower()
                 if data.get("ready") is False or status in (
                     "starting", "loading", "warming_up", "initializing", "error", "failed"
