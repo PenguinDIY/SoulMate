@@ -13,6 +13,7 @@ import socket
 import tempfile
 import threading
 import time
+import webbrowser
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -20,7 +21,7 @@ from typing import Any
 from uuid import uuid4
 
 from .adapters import ROLE_ORDER, create_adapter
-from .adapters.base import BaseAdapter, _short
+from .adapters.base import AdapterError, BaseAdapter, _short
 from .audio import (
     audio_extension,
     clean_for_speech,
@@ -30,7 +31,7 @@ from .audio import (
     wav_from_pcm,
     wav_to_pcm,
 )
-from .config import SettingsStore
+from .config import SettingsStore, avatar_display_url
 from .keywords import sync_kws_keywords
 from .timeline import MAX_SEGMENTS, joined_lines, performance_segments
 from .playback import open_stream_player, play_wav_file
@@ -171,6 +172,10 @@ class PipelineManager:
         self._avatar_service_wait = _AVATAR_SERVICE_WAIT
         self._avatar_display_wait = _AVATAR_DISPLAY_WAIT
         self.avatar_display_expected = False
+        self._display_startup: asyncio.Task | None = None
+        self.avatar_display_status: dict[str, Any] = {}
+        self.display_lock = asyncio.Lock()
+        self._web_pending = ("", 0.0)
         self._load_runs()
         for stale in self.audio_dir.glob("announce-*.wav"):
             stale.unlink(missing_ok=True)
@@ -523,10 +528,82 @@ class PipelineManager:
             "message": f"已关闭监听 {port} 的进程: " + ", ".join(map(str, pids)),
         }
 
+    def schedule_avatar_display(self) -> None:
+        if not self.avatar_display_expected:
+            return
+        task = asyncio.create_task(self.open_avatar_display(), name="avatar-display")
+        self._display_startup = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def open_avatar_display(self, mode: str | None = None) -> dict[str, Any]:
+        """Manual requests save preferences; launch requests wait for Node without blocking edits."""
+        manual = mode is not None
+        deadline = time.monotonic() + (0 if manual else 20)
+        while True:
+            async with self.display_lock:
+                module = self._config["modules"]["avatar"]
+                selected = mode if manual else module["display_mode"]
+                url = avatar_display_url(self._config)
+                adapter = self._adapters["avatar"]
+                if not hasattr(adapter, "select_display"):
+                    return {}
+                try:
+                    with self._process_operation("avatar"):
+                        health = await adapter.health() if url else None
+                        if health and health.ok:
+                            info = await adapter.select_display(selected, health.info)
+                            message = await self._show_avatar(selected, url, info)
+                            result = {"ok": True, "applied": True, "message": message}
+                        elif not url or manual:
+                            reason = "模块已停用" if not url else f"服务不可用：{health.detail}"
+                            result = {"ok": True, "applied": False, "message": f"{reason}。仅保存偏好，启用并启动时生效。"}
+                        elif time.monotonic() >= deadline:
+                            raise AdapterError(f"等待 Avatar 服务超时：{health.detail}")
+                        else:
+                            result = None
+                        if manual and selected != module["display_mode"]:
+                            self.store.update({"modules": {"avatar": {"display_mode": selected}}})
+                            module["display_mode"] = selected
+                except (AdapterError, LaunchError, OSError) as exc:
+                    logger.warning("Avatar display: %s", exc)
+                    result = {"ok": False, "applied": False, "message": str(exc)}
+                if result is not None:
+                    self.avatar_display_status = {**result, "mode": module["display_mode"]}
+                    return self.avatar_display_status
+            await asyncio.sleep(0.5)
+
+    async def _show_avatar(self, mode: str, url: str, info: dict[str, Any]) -> str:
+        if mode == "desktop":
+            self._web_pending = ("", 0.0)
+            return "桌面形象已就绪"
+        if info.get("web_ready", info.get("ready_clients", 0)):
+            self._web_pending = ("", 0.0)
+            return "Web 显示页已就绪"
+        pending_url, until = self._web_pending
+        if pending_url == url and time.monotonic() < until:
+            return "已请求打开 Web 页，请等待模型加载"
+        try:
+            opened = await asyncio.to_thread(webbrowser.open_new_tab, url)
+        except Exception as exc:
+            raise AdapterError(f"无法打开浏览器：{exc}") from exc
+        if not opened:
+            raise AdapterError(f"请手动打开 Avatar 页面：{url}")
+        self._web_pending = (url, time.monotonic() + 5)
+        return "已请求打开 Web 页，请等待模型加载"
+
+    async def display_after_launch(self, role: str, launched: dict[str, Any]) -> dict[str, Any]:
+        if role == "avatar" and launched.get("state") == "running" and self._avatar_module_active():
+            return await self.open_avatar_display()
+        return {}
+
     async def start_all_local_modules(self) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for role in ROLE_ORDER:
             module = self._config["modules"][role]
+            if role == "avatar" and not module.get("enabled"):
+                results.append({"role": role, "ok": False, "skipped": True, "message": "Avatar 已停用"})
+                continue
             spec = launch_spec(role, str(module.get("kind") or ""))
             if spec is None:
                 results.append(
@@ -545,6 +622,7 @@ class PipelineManager:
                     {"role": role, "ok": False, "skipped": False, "message": str(exc)}
                 )
                 continue
+            display = await self.display_after_launch(role, launched)
             running = launched.get("state") == "running"
             message = (
                 f"已启动 PID {launched.get('pid')}"
@@ -554,9 +632,9 @@ class PipelineManager:
             results.append(
                 {
                     "role": role,
-                    "ok": running,
+                    "ok": running and display.get("ok", True),
                     "skipped": False,
-                    "message": message,
+                    "message": message + ("；" + display["message"] if display else ""),
                     "launch": launched,
                 }
             )
@@ -878,7 +956,11 @@ class PipelineManager:
             return False
 
     async def _wait_for_avatar_display(self) -> bool:
-        """Wait briefly for the standalone page opened at startup to connect."""
+        """Do not issue enter to the old renderer while a mode switch is pending."""
+        if self._display_startup and self._display_startup.done():
+            result = self._display_startup.result()
+            if result and not result.get("applied"):
+                return False
 
         if await self._avatar_display_ready():
             return True
@@ -1037,6 +1119,11 @@ class PipelineManager:
     async def _output_announcement(
         self, record: dict[str, Any], *, prepared: list[bytes] | None = None, retry_window: float = 20.0,
     ) -> None:
+        # Display setup takes display_lock; config updates take it before _speech_lock.
+        pipeline = self._config["pipeline"]
+        if (record["event"] == "service_start" and self._display_startup
+                and pipeline["tts_avatar"] and pipeline["tts_playback"] != "manual"):
+            await asyncio.shield(self._display_startup)
         deadline = time.monotonic() + retry_window
         for attempt in range(_ANNOUNCEMENT_MAX_ATTEMPTS):
             try:

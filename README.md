@@ -1,14 +1,14 @@
 # SoulMate
 
-SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒、语音识别、大模型对话或语音合成，而是通过 HTTP 把五个独立的 PenguinDIY 项目——KWS、ASR、Animus、CosyVoice、Avatar——接成一条完整链路，并以浏览器面板提供适配器热切换、模块健康检查、唤醒词词表、固定条件语句播报和运行记录；虚拟形象由 Avatar 自己的浏览器页面独立展示，不内嵌在 SoulMate 面板中。它适合在本机把“唤醒 → 识别 → 带人格与记忆的回复 → 语音回答”的闭环跑起来，并可按需由独立的 Avatar 页面做虚拟形象演绎，同时保留每个环节独立启动、替换和排查的自由。
+SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒、语音识别、大模型对话或语音合成，而是通过 HTTP 把五个独立的 PenguinDIY 项目——KWS、ASR、Animus、CosyVoice、Avatar——接成一条完整链路，并以浏览器面板提供适配器热切换、模块健康检查、唤醒词词表、固定条件语句播报和运行记录；虚拟形象由 Avatar 自己的网页或桌面悬浮窗独立展示，不内嵌在 SoulMate 面板中。它适合在本机把“唤醒 → 识别 → 带人格与记忆的回复 → 语音回答”的闭环跑起来，并可按需由独立的 Avatar 页面做虚拟形象演绎，同时保留每个环节独立启动、替换和排查的自由。
 
 ## 一眼看懂
 
 - 面板与 API：`http://127.0.0.1:8787`，用 `python -m soulmate` 启动
-- 五个角色：唤醒 `wake` → 转写 `asr` → 对话 `llm` → 合成 `tts` → 形象 `avatar`（可选，在独立页面展示）
+- 五个角色：唤醒 `wake` → 转写 `asr` → 对话 `llm` → 合成 `tts` → 形象 `avatar`（可选，在网页或桌面展示）
 - 五个默认端口：KWS `50020`、ASR `50010`、Animus `7788`、CosyVoice `50000`、Avatar `50030`
 - 五个服务是独立项目，不在本仓库内；SoulMate 不加载它们的模型
-- 虚拟形象：Avatar 是一个浏览器 Live2D 内核；启用后由 SoulMate 驱动探出头/进入、语音、表情与动作、告别/离场，渲染页在 Avatar 自己的浏览器页面中显示（不在 SoulMate 面板内嵌）
+- 虚拟形象：Avatar 是一个浏览器 Live2D 内核；启用后由 SoulMate 驱动探出头/进入、语音、表情与动作、告别/离场，渲染页在 Avatar 自己的网页或桌面悬浮窗中显示（不在 SoulMate 面板内嵌）
 - 本地数据默认写入 `./data`；`data/config.json` 保存模块配置、唤醒词词表、条件语句和密钥
 
 ## 语音链路
@@ -88,11 +88,11 @@ python -m pip install -r requirements.txt
 python -m soulmate
 ```
 
-打开 `http://127.0.0.1:8787`。参数：`--host`（默认 `.env` 的 `127.0.0.1`）、`--port`（默认 `8787`）、`--open`（自动打开面板；Avatar 模块已启用时同时打开 Avatar 独立页面）、`--version`。看到 `SoulMate 0.1.0 -> http://127.0.0.1:8787` 即启动成功。
+打开 `http://127.0.0.1:8787`。参数：`--host`（默认 `.env` 的 `127.0.0.1`）、`--port`（默认 `8787`）、`--open`（自动打开面板；Avatar 模块已启用时按偏好打开 Avatar 显示端）、`--version`。看到 `SoulMate 0.1.0 -> http://127.0.0.1:8787` 即启动成功。
 
 也可以使用辅助脚本（脚本会自动使用 `.venv`，找不到时回退到系统 `python`）：
 
-**Windows 双击启动**：双击仓库根目录的 [`start.bat`](start.bat)。它会启动 SoulMate、自动打开面板（Avatar 模块已启用时同时打开 Avatar 独立页面），并在启动失败时停住窗口显示错误，不会一闪而过。在终端里也可以带参数运行它：
+**Windows 双击启动**：双击仓库根目录的 [`start.bat`](start.bat)。它会启动 SoulMate、自动打开面板（Avatar 模块已启用时按偏好打开 Avatar 显示端），并在启动失败时停住窗口显示错误，不会一闪而过。在终端里也可以带参数运行它：
 
 ```powershell
 .\start.bat --port 8788          # 带参数时不自动开浏览器
@@ -139,10 +139,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 ## 面板导览
 
-- **总览**：五个模块的在线/离线/加载中/已停用状态、KWS 监听器状态、运行数量汇总与最近运行；顶部状态持续轮询。启用 Avatar 且其服务在线时，虚拟形象只在 Avatar 自己的浏览器页面（默认 `http://127.0.0.1:50030`）显示，SoulMate 面板不内嵌它；用 `--open`（`start.bat` 默认）启动时，会在打开面板的同时自动打开该独立页面。侧栏“退出服务”可在确认后关闭 SoulMate 进程（按语音输出偏好处理退出语句）。
+- **总览**：五个模块的在线/离线/加载中/已停用状态、KWS 监听器状态、运行数量汇总与最近运行；顶部状态持续轮询。启用 Avatar 且其服务在线时，虚拟形象在 Avatar 网页或桌面悬浮窗显示，SoulMate 面板不内嵌它；用 `--open`（`start.bat` 默认）启动时，会在打开面板的同时按偏好打开显示端。侧栏“退出服务”可在确认后关闭 SoulMate 进程（按语音输出偏好处理退出语句）。
 - **语音实验**：麦克风录音、上传音频、输入文字；回复音频默认由主机系统扬声器播放（优先按表演时间线逐段合成，首段完成即播放），「语音输出 → 面板自动播放（备用）」开关只控制系统播放失败或 `tts_playback=browser` 时的浏览器回退播放。运行中显示各阶段和流式回复，最近一次结果保留在页面上。
 - **语音输出**：集中设置默认音色与语速、动态音色与语速、播放方式、PCM 流式播放、时间线与预合成、朗读文本清理、Avatar 口型和动作。顶部显示设置对应的优先输出路径，点击“保存语音输出”生效。“面板自动播放（备用）”仅保存在当前浏览器，适用于语音实验页的对话和各页面的条件播报。选择“仅合成，手动回放”时，两类音频均保存到运行记录，不自动出声或驱动形象。
-- **模块管理**：分页配置五个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。SoulMate 启动时会自动检测并拉起未运行的本地模块（可通过 `pipeline.auto_launch_modules` 关闭）。侧边栏提供**显存搬运**切换开关，可直接把 CosyVoice 合成模型在显存和内存之间搬运；CosyVoice 页的远端卡片显示对应状态。唤醒页还提供独立的**唤醒词词表**编辑器，并可把词表同步到本地 KWS 项目（写入 `config/keywords_raw.txt`、运行 `scripts/build-keywords.ps1`，并**完整重启 KWS 服务进程**让新关键词生效）。Avatar 页的远端卡片显示模型、展示相位/可见性、客户端与就绪数，并提供“探出头 · 进入”“发送动作”和“退场”按钮；动作列表来自 Avatar 项目的 `avatar.config.json`，虚拟形象本身显示在 Avatar 的独立页面中，本面板不做内嵌。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程；页面顶部提供“一键启动”和“一键关闭”来批量处理五个本地模块。保存后立即热切换。
+- **模块管理**：分页配置五个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。SoulMate 启动时会自动检测并拉起未运行的本地模块（可通过 `pipeline.auto_launch_modules` 关闭）。侧边栏提供**显存搬运**切换开关，可直接把 CosyVoice 合成模型在显存和内存之间搬运；CosyVoice 页的远端卡片显示对应状态。唤醒页还提供独立的**唤醒词词表**编辑器，并可把词表同步到本地 KWS 项目（写入 `config/keywords_raw.txt`、运行 `scripts/build-keywords.ps1`，并**完整重启 KWS 服务进程**让新关键词生效）。Avatar 页的远端卡片显示模型、展示相位/可见性、客户端与就绪数，并提供“探出头 · 进入”“发送动作”和“退场”按钮；动作列表来自 Avatar 项目的 `avatar.config.json`，虚拟形象本身显示在独立网页或桌面悬浮窗中，本面板不做内嵌。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程；页面顶部提供“一键启动”和“一键关闭”来批量处理五个本地模块。保存后立即热切换。
 - **条件语句**：为启动、退出、释放显存和加载显存设置固定播报。随机选句后直接进入语音输出，不经过 Animus；开启时间线时可用换行指定分段。
 - **运行记录**：查看每次运行的来源、状态、输入、转写、流式与最终回复、各阶段耗时和错误；可播放输出音频、回看输入音频。若启用了令牌，可通过侧栏“访问令牌”重新输入（保存在浏览器 `localStorage`）。
 
@@ -189,7 +189,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.com/PenguinDIY/Avatar)），默认地址 `http://127.0.0.1:50030`。它提供浏览器 Live2D 渲染页和 HTTP + SSE 控制内核；SoulMate 里只有 `avatar` / `avatar` 这一种 kind，也可以把整个模块停用而不影响语音链路。适配器选项只有 `timeout_seconds`（默认 `30` 秒，`1`–`120`），用于等待浏览器确认 `enter`/`leave` 指令。
 
-- **展示载体**：虚拟形象在 Avatar 自己的浏览器页面（默认 `http://127.0.0.1:50030`）中显示，SoulMate 面板不内嵌它。用 `--open` 启动 SoulMate 时，会等服务健康后在浏览器中自动打开这个页面（与面板一起）；页面通过 SSE 连接内核，模型加载完成后调用 `/api/ready` 声明就绪。启动条件播报会短暂等待该独立页接入（最多约 10 秒）；没有渲染页或未自动打开时，指令按 TTL 排队或过期，SoulMate 的启动/退出条件播报按所选播放方式输出，不驱动形象。
+- **切换显示模式**：进入「模块管理 → Avatar → 形象显示模式」，点击 **Web 网页**（默认）或 **桌面悬浮窗**，再点已选模式可重新打开。使用已保存的服务地址和启用状态，不会提交表单草稿。在线切换成功后保存 `modules.avatar.display_mode`；离线或停用只保存偏好。播报中冲突、桌面未就绪等失败会显示原因，保留原偏好。上方徽章表示实际显示端，勾选表示偏好。
+- **桌面准备**：使用新版 Avatar、本机回环地址（例如 `http://127.0.0.1:50030`）和 Node.js 22.12+，在 **Avatar 仓库**依次执行 `pnpm install`、`pnpm desktop:install`。仍按原方式启动 Node 服务，由 Avatar 启停 Electron。切到桌面时网页形象隐藏，切回 Web 时复用已就绪网页；无就绪页时才在运行 SoulMate 的主机上请求浏览器打开。旧版及远程服务可继续用 Web。
+- **启动规则**：`--open`、模块启动、重启、一键启动成功后，已启用的 Avatar 按保存模式打开。无 `--open` 时启动 SoulMate 仍可自动拉起 Node 服务，但不会主动打开显示端。没有就绪端时语音按原策略回退。显示模式不改变语音输出偏好。
 - **启动条件语句**：启用 Avatar 口型同步与动作、显示页就绪时，首段合成后先 `enter` 再 `speak`，系统模式下 Avatar 静音，浏览器模式由 Avatar 发声。
 - **退出条件语句**：同样开启同步与动作时，最后一段通过 `leave` 告别离场。关闭动作则只用 `speak` 同步口型，关闭同步或使用手动模式则不发送形象指令。
 - **对话驱动的表演**：`POST /api/chat` 携带 `avatar.timeline: true`、可用 `actions` 和 `voices`。Animus 校验后返回 `done.avatar.segments`，每段必须有 `text`，可选 `voice`、`speed`（0.5–2.0）和 `actions`（每段最多 4 个，限已声明的表情和动作）。整轮 1–32 段。例如：
@@ -205,7 +207,7 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 - **运行记录**：`avatar.segments` 包含台词、动作及合并音频内的 `start_ms`、`duration_ms`。展开“表演时间线”点击台词可从该处回放音频，不会再次驱动形象。`tts_segments` 为合成段数，`tts_segment_retries` 记录重试的段号（从 1 开始）。
 - **面板远端操作**：Avatar 页显示模型、展示相位/可见性、客户端与就绪数、动作列表，并提供“探出头 · 进入”“发送动作”“退场”按钮；对应 `GET /api/modules/avatar/remote` 和 `POST /api/modules/avatar/actions`（`enter`/`leave`/`stop`/`action`，`action` 需带 `name`）。
 - **本地启动**：与 Animus 相同，执行 `node src/server.js`，用环境变量 `AVATAR_HOST` / `AVATAR_PORT` 设置绑定地址；`runtime_path` 可指定 Node.js 路径。`avatar` 页的 `launch` 配置在“模块管理 → 本地启动”里填写。
-- **注意**：Avatar 的页面状态只在浏览器里；它下线、被停用或独立渲染页没有打开时，语音链路不受影响，只是没有虚拟形象展示。Avatar 的构建产物 `dist/` 已随其仓库提交，`node src/server.js` 可直接启动；若修改了 Avatar 前端源码，需要先在 Avatar 仓库执行 `pnpm build`。接口、模型和动作配置见 [Avatar README](https://github.com/PenguinDIY/Avatar#readme)。
+- **注意**：它下线、被停用或独立渲染页没有打开时，语音链路不受影响，只是没有虚拟形象展示。Avatar 的构建产物 `dist/` 已随其仓库提交，`node src/server.js` 可直接启动；若修改了 Avatar 前端源码，需要先在 Avatar 仓库执行 `pnpm build`。接口、模型和动作配置见 [Avatar README](https://github.com/PenguinDIY/Avatar#readme)。
 
 ### 管线参数
 
@@ -320,6 +322,7 @@ data/
 | POST | `/api/modules/{role}/test` | 立即执行模块健康检查，返回延迟与详情 |
 | GET | `/api/modules/{role}/remote` | 读取远端信息（KWS 内核与阈值、Animus provider/人格/会话、CosyVoice 音色与显存搬运状态、Avatar 展示状态/动作等） |
 | PUT | `/api/modules/wake/remote` | 更新 KWS 的 `speaker_threshold`、`wake_threshold`、`auto_transcribe` |
+| POST | `/api/modules/avatar/display` | `{"mode":"web"}` 或 `{"mode":"desktop"}`；返回 `ok, applied, mode, message`。仅保存时 `applied=false`，切换失败返回 502 和详情 |
 | POST | `/api/modules/{role}/actions` | 远端动作：KWS `restart`/`enable`/`disable`；Animus `switch_persona`/`set_default_model`/`reset_latest_session`；CosyVoice `offload`/`load`（`load` 可带 `force: true`）；Avatar `enter`/`leave`/`stop`/`action`（`action` 需带 `name`） |
 | POST | `/api/modules/{role}/stop` | 仅停止该模块匹配的本机进程，返回 `ok`、`state`、`pids` 和 `message`；未运行时为 `not_running` |
 | POST | `/api/modules/{role}/restart` | 校验后按已保存配置重启本机模块，返回 `ok`、`stop` 和 `launch`；不支持或端口未释放时返回 400 |
@@ -364,7 +367,7 @@ data/
 | 条件语句不播放 | 检查「语音输出」的播放方式、面板自动播放和 TTS 状态 | 手动模式请到运行记录回放；浏览器模式检查 Avatar 或面板顶部的播放按钮 |
 | 回复音频不自动播放 | `tts_playback` 是否为 `browser`；运行记录里的 `audio_output` / `playback_error`；「语音输出 → 面板自动播放（备用）」开关和浏览器自动播放权限 | 默认 `system` 由主机系统播放器播放，无需浏览器；系统播放失败时会回退浏览器，勾选备用开关并与页面交互一次；仍被拦截时点击音频播放 |
 | 模块 loading/offline | 各服务健康地址、模型是否加载、`base_url` | 等模型加载完；核对下游日志和端口；SoulMate 本身无需重启 |
-| 启动/退出时没有虚拟形象 | `avatar` 模块是否启用、Avatar `/api/health` 是否在线、Avatar 独立页面（默认 `http://127.0.0.1:50030`）是否已打开（浏览器才有渲染页）；是否配置了启用的“启动服务”“退出服务”语句 | 先启动本地 Avatar 模块；用 `start.bat` / `--open` 启动 SoulMate（会自动打开 Avatar 页面），或在浏览器单独打开 Avatar 页面；配置对应条件语句；查看 `data/logs/avatar.log` 与运行记录里的 `avatar_error` |
+| 启动/退出时没有虚拟形象 | `avatar` 模块是否启用、Avatar `/api/health` 是否在线、Avatar 网页或桌面端是否已就绪；是否配置了启用的“启动服务”“退出服务”语句 | 先启动本地 Avatar 模块；用 `start.bat` / `--open` 启动 SoulMate（会按偏好打开显示端），或在浏览器单独打开 Avatar 页面；配置对应条件语句；查看 `data/logs/avatar.log` 与运行记录里的 `avatar_error` |
 | Avatar 不显示动作 | `avatar.config.json` 的 `actions` 与 `GET /api/modules/avatar/remote` 的动作列表 | 模型不支持的动作会被忽略；在 Avatar 配置里补动作后重启 Avatar 模块，SoulMate 会重新读取能力 |
 | 改端口/地址不生效或冲突 | 是否改的是面板 `base_url`；8787 或下游端口是否被占用 | `.env` 五个 URL 只作首次配置；换 SoulMate 端口用 `--port`，换下游地址在面板改 |
 | 401 或保存失败 | 令牌是否正确保存；返回的错误；是否有运行在进行 | 用侧栏“访问令牌”重输，改 `.env` 后重启；400 多为地址/数值校验，保存需等待当前运行的串行锁 |

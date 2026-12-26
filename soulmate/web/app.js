@@ -319,6 +319,7 @@
       updateOffloadToggle();
       updateStudioWatch();
       updateModuleDots();
+      renderAvatarDisplay();
       if (state.view === 'overview') renderOverview();
       if (state.view === 'modules' && state.selectedRole === 'avatar') loadRemote('avatar');
     } catch (err) {
@@ -588,6 +589,7 @@ function renderModuleTabs() {
         <div><span class="eyebrow">MODULE / ${esc(role.toUpperCase())}</span><h2>${esc(meta.label)}</h2><p>${esc(meta.description)}</p></div>
         <span class="badge ${health && health.ok ? 'ok' : 'muted'}">${esc(healthText(health))}</span>
       </div>
+      ${role === 'avatar' ? '<div id="avatar-display" class="remote-block"></div>' : ''}
       <form id="module-form" class="module-form">
         <div class="form-grid">
           <div class="field">
@@ -820,6 +822,52 @@ function renderModuleTabs() {
     </div>`;
   }
 
+  function renderAvatarDisplay() {
+    const box = $('#avatar-display');
+    if (!box || !state.config) return;
+    const module = state.config.modules.avatar;
+    const health = healthFor('avatar');
+    const info = health?.info || {};
+    const busy = state.moduleBusy.avatar;
+    const desktop = info.display_mode === 'desktop';
+    const ready = desktop ? info.desktop_ready : (info.web_ready ?? info.ready_clients) > 0;
+    const current = !module.enabled ? '已停用' : !health?.ok ? '未连接' :
+      `${desktop ? '桌面' : 'Web'} · ${ready ? '已就绪' : '未就绪'}`;
+    const result = state.status?.avatar_display;
+    const note = result?.ok && result.applied ? '' : result?.message;
+    const controls = [['web', 'Web 网页'], ['desktop', '桌面悬浮窗']].map(([mode, label]) => {
+      const saved = module.display_mode === mode;
+      return `<button type="button" class="btn ${saved ? 'btn-primary' : 'btn-ghost'}" data-display="${mode}" aria-pressed="${saved}" ${busy || state.bulkBusy ? 'disabled' : ''}>${label}${saved ? ' ✓' : ''}</button>`;
+    });
+    const html = `<div class="remote-title">形象显示模式 <span class="badge ${health?.ok && ready ? 'ok' : 'muted'}">${current}</span></div>
+      <div class="remote-actions">${controls.join('')}</div>
+      <div class="help">点击即保存并切换，再点已选模式可重新打开。使用已保存的服务地址；离线或停用时仅保存偏好。桌面模式需要本机新版 Avatar。</div>
+      <div role="status" class="${!busy && result?.ok === false ? 'error-banner' : 'remote-note'}">${esc(busy === 'display' ? '正在应用显示模式…' : note || '')}</div>`;
+    if (box.dataset.content !== html) {
+      box.innerHTML = html;
+      box.dataset.content = html;
+    }
+  }
+
+  async function switchAvatarDisplay(mode) {
+    if (state.moduleBusy.avatar || state.bulkBusy) return;
+    state.moduleBusy.avatar = 'display';
+    renderModuleLaunch();
+    try {
+      const result = await request('/api/modules/avatar/display', { method: 'POST', body: { mode } });
+      state.config.modules.avatar.display_mode = result.mode;
+      if (state.status) state.status.avatar_display = result;
+      toast(result.message);
+    } catch (err) {
+      if (state.status) state.status.avatar_display = { ok: false, message: err.message };
+      toast(err.message, 'error');
+    } finally {
+      delete state.moduleBusy.avatar;
+      renderModuleLaunch();
+      refreshStatus();
+    }
+  }
+
   function remoteAvatarHtml(remote) {
     const current = remote.state || {};
     const ready = Number(remote.ready_clients || 0) > 0;
@@ -950,6 +998,7 @@ function renderModuleTabs() {
   const serviceLabels = { launch: '启动', restart: '重启', stop: '关闭' };
 
   function renderModuleLaunch() {
+    renderAvatarDisplay();
     const role = state.selectedRole;
     const box = $('#module-launch-result');
     if (!box) return;
@@ -1012,6 +1061,9 @@ function renderModuleTabs() {
       state.moduleLaunchErrors[role] = '';
       if (data.launch?.state === 'exited') {
         toast(`${name} 进程启动后退出，请查看日志`, 'error');
+      } else if (data.display) {
+        if (!data.display.ok) state.moduleLaunchErrors[role] = data.display.message;
+        toast(`${name} 进程已启动：${data.display.message}`, data.display.ok ? undefined : 'error');
       } else if (action === 'stop') {
         if (!data.ok) state.moduleLaunchErrors[role] = data.message;
         toast(`${name}：${data.message}`, data.ok ? undefined : 'error');
@@ -1725,7 +1777,7 @@ async function remoteAction(role, payload, successText = '操作已完成') {
       mode === 'system' ? '由运行 SoulMate 的设备出声。系统播放失败时可由面板接续播放。' :
       sync ? '优先由 Avatar 显示页播放。未就绪时由面板播放合并后的录音。' : '面板接收完整录音。需要自动出声时，请打开下方开关。';
     $('#avatar-note').textContent = manual ? '手动回放模式不驱动虚拟形象。' : !avatarEnabled ? '请先在模块管理启用 Avatar。' :
-      sync ? '需要打开 Avatar 独立显示页。未就绪时仍会正常生成语音。' : '仅输出语音，条件播报也不会驱动 Avatar。';
+      sync ? '需要打开 Avatar 网页或桌面形象。未就绪时仍会正常生成语音。' : '仅输出语音，条件播报也不会驱动 Avatar。';
   }
 
   async function saveOutput(form) {
@@ -1842,6 +1894,8 @@ async function remoteAction(role, payload, successText = '操作已完成') {
       return;
     }
     if (event.target.closest('#animus-reset-session')) { remoteAction('llm', { action: 'reset_latest_session' }); return; }
+    const displayButton = event.target.closest('[data-display]');
+    if (displayButton) { switchAvatarDisplay(displayButton.dataset.display); return; }
     if (event.target.closest('#avatar-enter-btn')) { remoteAction('avatar', { action: 'enter' }, 'Avatar 正在探出头'); return; }
     if (event.target.closest('#avatar-leave-btn')) { remoteAction('avatar', { action: 'leave' }, 'Avatar 正在退场'); return; }
     if (event.target.closest('#avatar-action-send')) {

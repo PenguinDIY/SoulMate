@@ -57,6 +57,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             await manager.auto_launch_local_modules()
         except Exception:  # noqa: BLE001 - startup must continue
             logger.exception("Could not auto-launch local modules")
+        manager.schedule_avatar_display()
         manager.trigger_event("service_start")
         try:
             yield
@@ -138,20 +139,31 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
 
     @app.put("/api/config")
     async def put_config(payload: dict[str, Any] = Body(...)):
-        try:
-            updated = store.update(payload)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        try:
-            await manager.apply_config(updated)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Could not apply configuration")
-            raise HTTPException(status_code=500, detail=f"Could not apply config: {exc}") from exc
+        async with manager.display_lock:
+            try:
+                updated = store.update(payload)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            try:
+                await manager.apply_config(updated)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Could not apply configuration")
+                raise HTTPException(status_code=500, detail=f"Could not apply config: {exc}") from exc
         return {"config": store.public_config()}
 
     @app.get("/api/adapters")
     async def adapters():
         return {"roles": role_metadata()}
+
+    @app.post("/api/modules/avatar/display")
+    async def avatar_display(payload: dict[str, Any] = Body(...)):
+        mode = payload.get("mode")
+        if mode not in ("web", "desktop"):
+            raise HTTPException(status_code=400, detail="mode 必须为 web 或 desktop")
+        result = await manager.open_avatar_display(mode)
+        if not result.get("ok"):
+            raise HTTPException(status_code=502, detail=result.get("message", "无法控制 Avatar 显示端"))
+        return result
 
     @app.post("/api/modules/start-all")
     async def start_all_modules():
@@ -248,7 +260,8 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             launched = await asyncio.to_thread(manager.launch_local_module, role)
         except LaunchError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"launch": launched}
+        display = await manager.display_after_launch(role, launched)
+        return {"launch": launched, **({"display": display} if display else {})}
 
     @app.post("/api/modules/{role}/stop")
     async def stop_local_module(role: str):
@@ -262,7 +275,11 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     async def restart_local_module(role: str):
         get_adapter(role)
         try:
-            return await asyncio.to_thread(manager.restart_local_module, role)
+            result = await asyncio.to_thread(manager.restart_local_module, role)
+            display = await manager.display_after_launch(role, result["launch"])
+            if display:
+                result["display"] = display
+            return result
         except (LaunchError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -310,6 +327,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             "watcher": manager.watcher_status(),
             "summary": manager.summary(),
             "auto_launch": manager.auto_launch_status(),
+            "avatar_display": manager.avatar_display_status,
         }
 
     @app.post("/api/pipeline/audio")

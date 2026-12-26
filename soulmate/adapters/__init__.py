@@ -43,7 +43,7 @@ ROLE_META: dict[str, dict[str, Any]] = {
     "avatar": {
         "label": "Avatar 虚拟形象",
         "short": "Avatar",
-        "description": "在浏览器中展示 Live2D 虚拟形象，并接收语音、表情与动作控制。",
+        "description": "在网页或桌面悬浮窗展示 Live2D 虚拟形象，并接收语音、表情与动作控制。",
         "default_kind": "avatar",
     },
 }

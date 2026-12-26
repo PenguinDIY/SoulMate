@@ -52,6 +52,7 @@ def default_config() -> dict[str, Any]:
         env_name, fallback = DEFAULT_URLS[role]
         base_url = os.getenv(env_name) or fallback
         modules[role] = default_module(role, base_url=base_url)
+    modules["avatar"]["display_mode"] = "web"
     return {
         "version": CONFIG_VERSION,
         "modules": modules,
@@ -264,6 +265,10 @@ def _apply_module(role: str, current: dict[str, Any], incoming: Any) -> dict[str
         module["api_key"] = current.get("api_key", "")
     else:
         module = copy.deepcopy(current)
+    if role == "avatar" and "display_mode" in incoming:
+        if incoming["display_mode"] not in ("web", "desktop"):
+            raise ValueError("avatar.display_mode must be web or desktop")
+        module["display_mode"] = incoming["display_mode"]
     if "enabled" in incoming:
         module["enabled"] = _as_bool(incoming["enabled"], f"{role}.enabled")
     if "base_url" in incoming:

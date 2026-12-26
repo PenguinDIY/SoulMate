@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from .base import AdapterError, BaseAdapter, HealthResult, OptionField, _short
 
@@ -40,11 +42,43 @@ class AvatarAdapter(BaseAdapter):
                 return self._health(False, "error", _short(data.get("error") or "Avatar is not healthy"), {}, started)
             info: dict[str, Any] = {}
             if isinstance(data, dict):
-                keys = ("name", "version", "model", "clients", "ready_clients", "phase", "visible", "uptime_sec")
+                keys = ("name", "version", "model", "clients", "ready_clients", "phase", "visible", "uptime_sec",
+                        "display_mode", "web_ready", "desktop_ready")
                 info = {key: data.get(key) for key in keys if key in data}
             return self._health(True, "ready", "", info, started)
         except Exception as exc:  # noqa: BLE001 - health checks must never raise
             return self._health(False, "offline", _short(str(exc)), {}, started)
+
+    async def select_display(self, mode: str, info: dict[str, Any]) -> dict[str, Any]:
+        """Only a loopback service may be asked to control the desktop."""
+        host = urlsplit(self.base_url).hostname
+        try:
+            local = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            local = host == "localhost"
+        if mode == "web" and info.get("display_mode", "web") == "web":
+            # Legacy and remote services can be viewed without a control API.
+            if not local or "display_mode" not in info or not info.get("web_ready") or info.get("visible") is not False:
+                return info
+        if (mode == "desktop" and local and info.get("display_mode") == "desktop"
+                and info.get("desktop_ready") is True and info.get("visible") is not False):
+            return info
+        if not local:
+            raise AdapterError("切换桌面形象需要本机回环地址，请使用 127.0.0.1 或 localhost")
+        if "display_mode" not in info:
+            raise AdapterError("此版本 Avatar 不支持桌面模式，请升级 Avatar")
+        response = await self._request(
+            "POST", "/api/display", headers={"X-Avatar-Control": "1"}, json={"mode": mode}, timeout=20.0,
+        )
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise AdapterError("Avatar 显示接口未返回 JSON") from exc
+        if (response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True
+                or result.get("display_mode") != mode or result.get("desktop_ready") is not (mode == "desktop")
+                or type(result.get("web_ready")) is not int or result["web_ready"] < 0):
+            raise AdapterError("Avatar 未确认显示模式或显示端尚未就绪")
+        return result
 
     async def state(self) -> dict[str, Any]:
         data = await self._get_json("/api/state", timeout=4.0)
