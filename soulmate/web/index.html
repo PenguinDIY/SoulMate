@@ -68,7 +68,7 @@
       <header class="topbar">
         <div>
           <h1 id="page-title">总览</h1>
-          <p id="page-subtitle">你的五个模块，正在一条链路上呼吸。</p>
+          <p id="page-subtitle">语音链路与运行状态</p>
         </div>
         <div class="top-status" id="top-status" aria-live="polite">
           <span class="status-dot"></span><span>连接中…</span>
@@ -84,7 +84,35 @@
       </div>
 
       <section class="view is-active" id="view-overview" data-view-panel="overview">
-        <div id="overview-content" class="overview-content"></div>
+        <div id="overview-content" class="overview-content" hidden>
+          <section class="hero">
+            <span class="hero-kicker">SOULMATE &nbsp; / &nbsp; VOICE STUDIO</span>
+            <h2>此刻，想聊点什么？</h2>
+            <p>用声音或文字，开始一段新的对话。</p>
+            <div class="hero-actions">
+              <button class="btn btn-primary" data-view="studio">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg>开始对话
+              </button>
+              <button class="btn btn-ghost" data-view="runs">运行记录 ↗</button>
+            </div>
+          </section>
+          <section class="chain">
+            <div class="card-head"><h2>语音链路</h2><button class="text-btn" data-view="modules">管理模块 →</button></div>
+            <div class="pipeline-grid"></div>
+          </section>
+          <div class="stat-row" aria-label="运行统计"></div>
+          <div class="overview-grid">
+            <section class="card">
+              <div class="card-head"><h2>唤醒监听</h2><span class="tiny-badge" id="watch-state"></span></div>
+              <div class="watcher-lines"></div>
+            </section>
+            <section class="card">
+              <div class="card-head"><h2>最近运行</h2><button class="text-btn" data-view="runs">全部记录 →</button></div>
+              <div class="recent-block"></div>
+            </section>
+          </div>
+        </div>
+        <div id="overview-feedback" class="loading-block" role="status">正在连接 SoulMate…</div>
       </section>
 
       <section class="view" id="view-studio" data-view-panel="studio">
@@ -137,7 +165,7 @@
             <div class="card-head">
               <div>
                 <span class="eyebrow">CONVERSATION</span>
-                <h2>正在发生什么</h2>
+                <h2>对话详情</h2>
               </div>
               <span class="tiny-badge" id="studio-run-badge">等待输入</span>
             </div>
@@ -166,7 +194,7 @@
           <div>
             <span class="eyebrow">MODULES</span>
             <h2>统一管理五个模块</h2>
-            <p>每个模块都可以换适配器、改连接地址、调管线参数。保存后热切换，不需要重启 SoulMate。一键启动/关闭使用已保存的本地项目配置；第五个模块 Avatar 负责在浏览器里展示并表演虚拟形象。</p>
+            <p>保存后立即生效，无需重启。一键启动和关闭使用已保存的本地项目配置。</p>
           </div>
           <div class="heading-actions">
             <button class="btn btn-primary btn-sm" id="start-all-modules-btn" type="button">一键启动</button>
@@ -186,7 +214,7 @@
           <div>
             <span class="eyebrow">EVENT PHRASES</span>
             <h2>服务变化或显存搬运时，播放一句话</h2>
-            <p>目前固定为“启动服务”“退出服务”“释放显存”“加载显存”几种条件，和说话内容无关。每个条件下可以独立新增或删除多条语句，触发时随机选择一条；保存后立即生效。播报由运行 SoulMate 的这台机器的系统扬声器播放，不受浏览器自动播放限制。若 Avatar 虚拟形象已连接，启动/退出语句会同步驱动它的口型、表情与动作；退出时会先等它完成告别并走出界面，再结束 SoulMate。“启动服务”的 Avatar 会先从侧边探出头，再进入界面开口。</p>
+            <p>为每个事件添加多条语句，触发时随机播放一条。声音从服务所在设备输出；连接 Avatar 后，启动和退出时会同步表演。</p>
           </div>
         </div>
         <div class="card announcement-card">
@@ -195,7 +223,7 @@
             <div class="module-actions">
               <button class="btn btn-primary" type="submit">保存条件语句</button>
               <span class="spacer"></span>
-              <span class="hint">服务启动/退出与显存搬运事件由后端触发，页面自动播放。</span>
+              <span class="hint">保存后立即生效。</span>
             </div>
           </form>
         </div>

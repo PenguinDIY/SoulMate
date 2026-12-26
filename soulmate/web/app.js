@@ -14,7 +14,7 @@
     queued: '排队中', running: '进行中', succeeded: '已完成', failed: '失败', skipped: '已跳过'
   };
   const VIEW_META = {
-    overview: ['总览', '你的五个模块，正在一条链路上呼吸。'],
+    overview: ['总览', '语音链路与运行状态'],
     studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过语音链路。'],
     modules: ['模块管理', '统一管理五个项目的连接、参数与远端设置。'],
     announcements: ['条件语句', '在服务启动/退出与 CosyVoice 显存搬运时，播放你为每个条件配置的语句。'],
@@ -236,7 +236,7 @@
 
   function showBootError(message) {
     $('#top-status').innerHTML = '<span class="status-dot is-err"></span><span>无法连接 SoulMate</span>';
-    $('#overview-content').innerHTML = `<div class="card"><div class="empty-state"><div class="empty-orb"></div><h3>还没有连上 SoulMate</h3><p>${esc(message)}</p><button class="btn btn-primary" data-retry-boot>重试</button></div></div>`;
+    $('#overview-feedback').innerHTML = `<div class="card"><div class="empty-state"><div class="empty-orb"></div><h3>还没有连上 SoulMate</h3><p>${esc(message)}</p><button class="btn btn-primary" data-retry-boot>重试</button></div></div>`;
   }
 
   function updateTopStatus() {
@@ -321,7 +321,12 @@
 
   function navigate(view) {
     state.view = VIEW_META[view] ? view : 'overview';
-    $$('.nav-btn').forEach((btn) => btn.classList.toggle('is-active', btn.dataset.view === state.view));
+    $$('.nav-btn').forEach((btn) => {
+      const active = btn.dataset.view === state.view;
+      btn.classList.toggle('is-active', active);
+      if (active) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
+    });
     $$('[data-view-panel]').forEach((panel) => panel.classList.toggle('is-active', panel.dataset.viewPanel === state.view));
     const meta = VIEW_META[state.view];
     $('#page-title').textContent = meta[0];
@@ -339,6 +344,7 @@
     }
     if (state.view === 'announcements') renderAnnouncements();
     if (state.view === 'runs') renderRuns();
+    if (window.scrollY > 0) $('#main').scrollIntoView({ behavior: 'instant' });
   }
 
   async function pollRuns() {
@@ -394,17 +400,38 @@
     return `<div class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc(title)}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span>${playbackBadges(run)}</div>${replyHtml}</div>`;
   }
 
-function pipelineHtml() {
-    const glyph = { wake: 'K', asr: 'A', llm: 'N', tts: 'C', avatar: 'V' };
-    return ROLES.map((role, index) => {
+  const moduleIcons = {
+    wake: 'M9 5a10 10 0 0 0 0 14M15 5a10 10 0 0 1 0 14M10 9a4 4 0 0 0 0 6M14 9a4 4 0 0 1 0 6M12 12h.1',
+    asr: 'M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4',
+    llm: 'M12 2Q13 11 22 12Q13 13 12 22Q11 13 2 12Q11 11 12 2ZM19 3v4m-2-2h4',
+    tts: 'M3 9h4l6-5v16l-6-5H3ZM16 9q3 3 0 6M19 6q6 6 0 12',
+    avatar: 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21a8 6 0 0 1 16 0Z'
+  };
+
+  function updatePipeline() {
+    const grid = $('.pipeline-grid');
+    if (!grid.childElementCount) {
+      grid.innerHTML = ROLES.map((role, i) => `
+        <button class="pipe-step" data-goto-role="${role}">
+          <span class="pipe-top"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${moduleIcons[role]}"/></svg>
+            <span class="pipe-name">${ROLE_SHORT[role]}</span><span class="pipe-num">0${i + 1}</span>
+          </span>
+          <span class="pipe-kind"></span>
+          <span class="pipe-foot"><span class="pipe-status"><span class="status-dot"></span><span></span></span><span class="latency"></span></span>
+        </button>`).join('');
+    }
+    for (const button of grid.children) {
+      const role = button.dataset.gotoRole;
       const item = healthFor(role);
-      const meta = roleMeta(role);
-      const kind = item ? item.kind : (state.config.modules[role] || {}).kind;
-      const label = meta ? meta.label : (ROLE_SHORT[role] || role);
-      const number = String(index + 1).padStart(2, '0');
-      const latency = item && item.latency_ms != null ? Math.round(item.latency_ms) + ' ms' : '';
-      return `<div class="pipe-step" role="button" tabindex="0" data-goto-role="${role}"><div class="pipe-top"><span class="pipe-icon">${glyph[role]}</span><span class="pipe-num">${number}</span></div><div class="pipe-name">${esc(ROLE_SHORT[role])}</div><div class="pipe-kind">${esc(kind || '')}</div><div class="pipe-foot"><span class="pipe-status"><span class="status-dot ${healthDot(item)}"></span>${esc(healthText(item))}</span><span>${esc(latency || label)}</span></div><span class="pipe-arrow">›</span></div>`;
-    }).join('');
+      const kind = item?.kind || state.config.modules[role]?.kind;
+      const name = ROLE_SHORT[role];
+      const label = (roleMeta(role)?.label || '').replace(name, '').trim();
+      const adapter = kind?.toLowerCase() === name.toLowerCase() ? '' : kind;
+      $('.pipe-kind', button).textContent = [label, adapter].filter(Boolean).join(' · ') || kind || '—';
+      $('.status-dot', button).className = 'status-dot ' + healthDot(item);
+      $('.pipe-status span:last-child', button).textContent = healthText(item);
+      $('.latency', button).textContent = item?.latency_ms == null ? '—' : `${Math.round(item.latency_ms)} ms`;
+    }
   }
 
   function renderOverview() {
@@ -413,14 +440,18 @@ function pipelineHtml() {
     const summary = (state.status && state.status.summary) || state.runsSummary || { total: 0, active: 0, succeeded: 0, failed: 0 };
     const watcherText = watcher.state === 'watching' ? '监听中' : ({ error: '异常', starting: '启动中', disabled: '未启用', stopped: '已停止' }[watcher.state] || '未监听');
     const recent = state.runs.slice(0, 3).map(runSummaryHtml).join('') || '<div class="empty-state"><p>还没有对话记录。</p></div>';
-    $('#overview-content').innerHTML = `
-      <section class="hero"><div class="hero-inner"><span class="hero-kicker">● 五模块已接入 · 灵魂伴侣</span><h2>把听见的，变成<em>回应</em>。</h2><p>KWS 负责听见，ASR 把语音变成文字，Animus 给出回应，CosyVoice 再把回应说给你听；Avatar 作为独立的虚拟形象内核可选接入。五个项目保持独立，经 HTTP 边界连成一条链路。</p><div class="hero-actions"><button class="btn btn-primary" data-view="studio">开始对话</button><button class="btn btn-ghost" data-view="modules">管理五个模块</button></div></div></section>
-      <section class="card"><div class="card-head"><div><span class="eyebrow">PIPELINE</span><h2>一条链路，五次呼吸</h2></div><span class="tiny-badge">${Number(summary.total || 0)} 次运行</span></div><div class="pipeline-grid">${pipelineHtml()}</div></section>
-      <div class="stat-row"><div class="stat-card"><div class="stat-value">${Number(summary.total || 0)}</div><div class="stat-label">累计运行</div></div><div class="stat-card"><div class="stat-value">${Number(summary.succeeded || 0)}</div><div class="stat-label">已完成</div></div><div class="stat-card"><div class="stat-value">${Number(summary.failed || 0)}</div><div class="stat-label">失败</div></div><div class="stat-card"><div class="stat-value">${Number(summary.active || 0)}</div><div class="stat-label">进行中</div></div></div>`;
-    $('#overview-content').insertAdjacentHTML('beforeend', `<div class="overview-grid">
-        <section class="card"><div class="card-head"><div><span class="eyebrow">KWS WATCHER</span><h2>唤醒监听</h2></div><span class="tiny-badge">${esc(watcherText)}</span></div><div class="watcher-lines"><div><span>监听状态</span><strong>${esc(watcherText)}</strong></div><div><span>最近轮询</span><strong>${esc(formatTime(watcher.last_poll_at))}</strong></div><div><span>已触发对话</span><strong>${Number(watcher.triggered || 0)}</strong></div><div><span>最近错误</span><strong>${esc(watcher.last_error || '无')}</strong></div></div></section>
-        <section class="card"><div class="card-head"><div><span class="eyebrow">RECENT</span><h2>最近运行</h2></div><button class="btn btn-ghost btn-sm" data-view="runs">全部记录</button></div><div class="recent-block">${recent}</div></section>
-      </div>`);
+    $('#overview-feedback').hidden = true;
+    $('#overview-content').hidden = false;
+    updatePipeline();
+    const stats = [['累计运行', summary.total], ['已完成', summary.succeeded], ['失败', summary.failed], ['进行中', summary.active]];
+    $('.stat-row').innerHTML = stats.map(([title, value]) => `
+      <div class="stat-card"><span>${title}</span><strong>${Number(value || 0)}</strong></div>`).join('');
+    $('#watch-state').textContent = watcherText;
+    $('.watcher-lines').innerHTML = `
+      <div><span>最近轮询</span><strong>${esc(formatTime(watcher.last_poll_at))}</strong></div>
+      <div><span>已触发对话</span><strong>${Number(watcher.triggered || 0)}</strong></div>
+      <div><span>最近错误</span><strong>${esc(watcher.last_error || '无')}</strong></div>`;
+    $('.recent-block').innerHTML = recent;
   }
 
   function stageHtml(run, compact = false) {
