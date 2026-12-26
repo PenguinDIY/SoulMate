@@ -235,7 +235,7 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 
 | 条件 | 触发时机 |
 | --- | --- |
-| 启动服务（`service_start`） | 服务启动完成后在后台输出，系统播放不要求面板在线 |
+| 启动服务（`service_start`） | 在后台等待 CosyVoice 健康检查通过后播报，最长等待 120 秒；等待期间不阻塞面板或其他语音任务，退出时不再补播欢迎语 |
 | 退出服务（`service_stop`） | 在关闭连接前输出；需要面板接收时等待确认，手动回放模式保存录音后退出 |
 | 释放显存（`tts_offload`） | 通过侧边栏开关或 `POST /api/modules/tts/actions` 把 CosyVoice 从显存换出到内存并实际发生搬运时 |
 | 加载显存（`tts_load`） | 通过同一个入口把 CosyVoice 从内存搬回显存并实际发生搬运时 |

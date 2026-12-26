@@ -73,6 +73,11 @@ class CosyVoiceAdapter(BaseAdapter):
                         "offload",
                     )
                 }
+                status = str(data.get("status") or "").strip().lower()
+                if data.get("ready") is False or status in (
+                    "starting", "loading", "warming_up", "initializing", "error", "failed"
+                ):
+                    return self._health(False, status or "starting", str(data.get("detail") or status), info, started)
             return self._health(True, "ready", "", info, started)
         except Exception as exc:
             return self._health(False, "offline", _short(str(exc)), {}, started)

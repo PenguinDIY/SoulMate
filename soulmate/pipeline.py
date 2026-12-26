@@ -51,6 +51,8 @@ logger = logging.getLogger("soulmate.pipeline")
 STAGE_KEYS = ("input", "asr", "llm", "tts")
 TERMINAL_STATUSES = ("succeeded", "failed")
 _ANNOUNCEMENT_TTS_TIMEOUT = 15.0
+_STARTUP_TTS_WAIT = 120.0
+_STARTUP_TTS_POLL = 1.0
 _ANNOUNCEMENT_MAX_ATTEMPTS = 10
 _ANNOUNCEMENT_RETENTION = 100
 _AVATAR_STARTUP_WAIT = 10.0
@@ -345,6 +347,7 @@ class PipelineManager:
         await self._stop_watcher()
         was_shutdown = self._shutdown
         self._shutdown = False
+        self._service_stop_emitted = False
         if was_shutdown and self._adapters_closed:
             self._adapters = {
                 role: create_adapter(role, self._config["modules"][role]) for role in ROLE_ORDER
@@ -1150,18 +1153,58 @@ class PipelineManager:
         self._schedule_announcement(record)
         return self._public_announcement(record)
 
+    async def _wait_for_startup_tts(self) -> None:
+        """Wait outside the speech lock: a launched process may still be loading weights."""
+        deadline = time.monotonic() + _STARTUP_TTS_WAIT
+        launch = next((item for item in self._auto_launch_results if item.get("role") == "tts"), {})
+        while not self._shutdown and not self._service_stop_emitted:
+            module = self._config["modules"]["tts"]
+            adapter = self._adapters["tts"]
+            if not module.get("enabled"):
+                raise AdapterError("语音合成模块未启用")
+            if adapter.kind != "cosyvoice":
+                # Other TTS providers may support speech without a health/models endpoint.
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdapterError(f"等待 CosyVoice 就绪超时（{_STARTUP_TTS_WAIT:g} 秒），请检查语音合成服务和启动日志")
+            try:
+                health = await asyncio.wait_for(adapter.health(), timeout=min(4.0, remaining))
+            except Exception as exc:  # A connection refusal is normal during cold start.
+                logger.debug("CosyVoice startup probe: %s", _error_text(exc))
+            else:
+                if adapter is not self._adapters["tts"]:
+                    continue  # The user changed the module while the probe was running.
+                if health.ok:
+                    return
+                if health.status in ("error", "failed"):
+                    raise AdapterError(f"CosyVoice 服务异常：{health.detail or health.status}")
+            if launch.get("state") == "failed":
+                raise AdapterError(f"CosyVoice 启动失败：{launch.get('message') or '请检查启动日志'}")
+            await asyncio.sleep(min(_STARTUP_TTS_POLL, max(0.0, deadline - time.monotonic())))
+
     async def _output_announcement(
         self, record: dict[str, Any], *, prepared: list[bytes] | None = None, retry_window: float = 20.0,
     ) -> None:
-        # Display setup takes display_lock; config updates take it before _speech_lock.
-        pipeline = self._config["pipeline"]
-        if (record["event"] == "service_start" and self._display_startup
-                and pipeline["tts_avatar"] and pipeline["tts_playback"] != "manual"):
-            await asyncio.shield(self._display_startup)
+        startup = record["event"] == "service_start"
+        if startup:
+            try:
+                await self._wait_for_startup_tts()
+            except AdapterError as exc:
+                if not self._shutdown and not self._service_stop_emitted:
+                    record.update(status="failed", error=str(exc), delivered=False)
+                    logger.warning("Startup announcement: %s", exc)
+                return
+            # Display initialization runs in parallel with the TTS readiness probes.
+            pipeline = self._config["pipeline"]
+            if self._display_startup and pipeline["tts_avatar"] and pipeline["tts_playback"] != "manual":
+                await asyncio.shield(self._display_startup)
         deadline = time.monotonic() + retry_window
         for attempt in range(_ANNOUNCEMENT_MAX_ATTEMPTS):
             try:
                 async with self._speech_lock:
+                    if startup and (self._shutdown or self._service_stop_emitted):
+                        return  # Never play a delayed greeting after the farewell.
                     if prepared is None:
                         record["lines"] = self._phrase_lines(record["text"])
                     await self._output_speech(record, "\n".join(record["lines"]), prepared=prepared)

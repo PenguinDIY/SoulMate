@@ -1177,6 +1177,100 @@ def test_custom_wake_word_lexicon_is_used_for_stripping(tmp_path):
         assert run["transcript"] == "今天天气真好。"
 
 
+def test_startup_announcement_waits_for_cosyvoice_without_blocking(tmp_path, monkeypatch):
+    store = make_store(tmp_path, pipeline={"tts_playback": "browser", "tts_avatar": False})
+    store.update({"event_phrases": [{"event": "service_start", "text": "欢迎回来"}]})
+    monkeypatch.setattr(pipeline_module, "_STARTUP_TTS_POLL", 0.01)
+    tts = CosyVoiceAdapter({"base_url": "http://tts.test", "options": {"voice": "test"}})
+    calls = []
+    loading, ready = threading.Event(), threading.Event()
+
+    def respond(request):
+        calls.append(request.url.path)
+        if request.url.path == "/api/health":
+            if len(calls) == 1:
+                raise httpx.ConnectError("not listening", request=request)
+            if not ready.is_set():
+                loading.set()
+                return httpx.Response(200, json={"status": "loading"})
+            return httpx.Response(200, json={"status": "ok"})
+        assert request.url.path == "/api/tts" and ready.is_set()
+        return httpx.Response(200, content=make_wav())
+
+    tts._http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    app = make_app(store, {"tts": tts})
+    with TestClient(app) as client:
+        assert loading.wait(2)
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/announcements").json()["events"] == []
+        assert not app.state.manager._speech_lock.locked()
+        assert set(calls) == {"/api/health"}
+        ready.set()
+        item = wait_for_announcement(client)
+        assert item["audio_url"] and not item["error"]
+        assert calls.count("/api/tts") == 1
+        assert client.get("/api/announcements").json()["events"] == []
+
+
+def test_startup_announcement_timeout_reported_once(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update({"event_phrases": [{"event": "service_start", "text": "欢迎回来"}]})
+    monkeypatch.setattr(pipeline_module, "_STARTUP_TTS_WAIT", 0.05)
+    tts = FakeTTS()
+
+    async def stalled():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(tts, "health", stalled)
+    with TestClient(make_app(store, {"tts": tts})) as client:
+        event = wait_for_announcement(client)
+        assert "等待 CosyVoice 就绪超时" in event["error"]
+        assert not event["audio_url"] and not tts.texts
+        assert client.get("/api/announcements").json()["events"] == []
+
+
+def test_startup_announcement_cancelled_on_shutdown(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update({"event_phrases": [{"event": "service_start", "text": "欢迎回来"}]})
+    tts = FakeTTS()
+    probing, cancelled = threading.Event(), threading.Event()
+
+    async def wait_until_cancelled():
+        probing.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(tts, "health", wait_until_cancelled)
+    with TestClient(make_app(store, {"tts": tts})) as client:
+        assert probing.wait(2)
+        assert client.get("/api/announcements").json()["events"] == []
+    assert cancelled.is_set() and not tts.texts
+
+
+def test_startup_announcement_reports_failed_launch(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update({"event_phrases": [{"event": "service_start", "text": "欢迎回来"}]})
+    tts = FakeTTS()
+    manager = make_app(store, {"tts": tts}).state.manager
+    manager._auto_launch_results = [{"role": "tts", "state": "failed", "message": "进程已退出"}]
+
+    async def offline():
+        return HealthResult(False, "offline")
+
+    monkeypatch.setattr(tts, "health", offline)
+
+    async def check():
+        manager.trigger_event("service_start")
+        await asyncio.wait_for(asyncio.gather(*manager._tasks), timeout=1)
+        events = await manager.pending_announcements()
+        assert len(events) == 1 and "进程已退出" in events[0]["error"]
+        assert not tts.texts
+
+    asyncio.run(check())
+
+
 def test_event_announcements_play_on_the_local_system(tmp_path, monkeypatch):
     store = make_store(tmp_path)
     store.update(
