@@ -30,6 +30,7 @@ from .audio import (
 )
 from .config import SettingsStore
 from .keywords import sync_kws_keywords
+from .timeline import joined_lines, performance_segments
 from .playback import open_stream_player, play_wav_file
 from .launcher import (
     LaunchError,
@@ -1585,71 +1586,62 @@ class PipelineManager:
             raise _StageFailure("tts", "TTS returned empty audio")
         return bytes(audio)
 
-    async def _segmented_avatar_speech(
+    async def _segmented_speech(
         self,
         tts_adapter: BaseAdapter,
-        avatar_adapter: BaseAdapter,
+        avatar_adapter: BaseAdapter | None,
         *,
-        run_id: str,
-        speech_text: str,
-        segments: list[str],
-        first_audio: bytes,
-        voice: str | None,
-        speed: float | None,
+        run: dict[str, Any],
+        segments: list[dict[str, Any]],
         playback_mode: str,
-        actions: list[dict[str, str]],
     ) -> dict[str, Any]:
-        """Synthesize sentence-sized WAVs and play each as soon as it is ready.
-
-        The first segment is synthesized by the caller, so playback and the
-        Avatar lip-sync start before the rest of the reply is synthesized. A
-        background task prepares the following segments while the current WAV
-        plays. Avatar commands stay ordered; the host/system playback of each
-        segment and its Avatar command run concurrently. The caller still gets
-        one combined WAV for run storage and browser replay.
-        """
-        first_prepared = _prepare_tts_wav(first_audio)
-        sample_rate, channels, sample_width = first_prepared[2:]
-        expected_format = (sample_rate, channels, sample_width)
-        pcm = bytearray()
+        """Play in order while synthesizing at most one clip ahead of playback."""
+        run_id = run["id"]
         total = len(segments)
-        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        pcm = bytearray()
 
-        async def produce() -> None:
-            for segment in segments[1:]:
+        async def prepare(position: int) -> tuple[bytes, bytes, int, int, int]:
+            part = segments[position]
+            for attempt in range(2):
                 try:
                     audio = await self._synthesize_speech_audio(
-                        tts_adapter, segment, voice=voice, speed=speed
+                        tts_adapter, part["text"], voice=part.get("voice"), speed=part.get("speed")
                     )
-                    prepared = _prepare_tts_wav(audio)
+                    return _prepare_tts_wav(audio)
                 except _StageFailure as exc:
-                    await queue.put(("error", exc))
-                    return
-                except Exception as exc:  # noqa: BLE001
-                    await queue.put(("error", _StageFailure("tts", _error_text(exc))))
-                    return
-                await queue.put(("audio", prepared))
-            await queue.put(("done", None))
+                    if attempt:
+                        raise _StageFailure("tts", f"Segment {position + 1}/{total}: {exc.message}") from exc
+                    # Retry only this clip. Restarting the entire reply repeats earlier dialogue.
+                    run.setdefault("tts_segment_retries", []).append(position + 1)
+                    logger.warning("Retrying TTS segment %s: %s", position + 1, exc.message)
 
-        producer = asyncio.create_task(
-            produce(), name=f"tts-segments-{run_id}"
-        )
+        first = await prepare(0)
+        sample_rate, channels, sample_width = first[2:]
+        expected_format = first[2:]
+        pending = None
         played_system = playback_mode == "system"
         playback_error = ""
-        avatar_ok = True
+        avatar_ok = avatar_adapter is not None
         avatar_error = ""
-        avatar_available = True
-        position = 0
-        current = first_prepared
+        played_frames = 0
         try:
             with tempfile.TemporaryDirectory(prefix=f"soulmate-{run_id}-segments-") as temp_dir:
                 segment_path = Path(temp_dir) / "segment.wav"
-                while True:
+                for position, part in enumerate(segments):
+                    current = first if pending is None else await pending
                     wav, pcm_part, rate, channel_count, width = current
                     if (rate, channel_count, width) != expected_format:
                         raise _StageFailure(
                             "tts", "TTS segments returned different audio formats"
                         )
+                    if position + 1 < total:
+                        pending = asyncio.create_task(
+                            prepare(position + 1), name=f"tts-{run_id}-{position + 2}"
+                        )
+                    if run.get("avatar", {}).get("segments"):
+                        start = len(pcm) // (channels * sample_width)
+                        part["start_ms"] = round(start * 1000 / sample_rate)
+                        part["duration_ms"] = round(len(pcm_part) * 1000 / (sample_rate * channels * sample_width))
                     pcm.extend(pcm_part)
                     try:
                         segment_path.write_bytes(wav)
@@ -1657,15 +1649,15 @@ class PipelineManager:
                         raise _StageFailure("tts", _error_text(exc)) from exc
 
                     speak_task: asyncio.Task[Any] | None = None
-                    if avatar_available:
+                    if avatar_ok and avatar_adapter is not None:
                         payload: dict[str, Any] = {
                             "type": "speak",
-                            "text": speech_text,
+                            "text": part["text"],
                             "audio": base64.b64encode(wav).decode("ascii"),
                             "muted": playback_mode != "browser",
                         }
-                        if position == 0 and actions:
-                            payload["actions"] = actions
+                        if part["actions"]:
+                            payload["actions"] = part["actions"]
                         command_wait = max(20.0, (wav_duration(wav) or 0.0) + 20.0)
                         speak_task = asyncio.create_task(
                             avatar_adapter.command(
@@ -1675,7 +1667,7 @@ class PipelineManager:
                         )
 
                     try:
-                        if playback_mode == "system":
+                        if played_system:
                             try:
                                 await asyncio.to_thread(
                                     play_wav_file, segment_path, wait=True
@@ -1690,7 +1682,6 @@ class PipelineManager:
                             try:
                                 avatar_result = await speak_task
                             except Exception as exc:  # noqa: BLE001
-                                avatar_available = False
                                 avatar_ok = False
                                 if not avatar_error:
                                     avatar_error = _error_text(exc)
@@ -1701,7 +1692,6 @@ class PipelineManager:
                                 if not isinstance(avatar_result, dict) or not avatar_result.get(
                                     "ok"
                                 ):
-                                    avatar_available = False
                                     avatar_ok = False
                                     if not avatar_error:
                                         avatar_error = _short(str(avatar_result))
@@ -1715,22 +1705,15 @@ class PipelineManager:
                             await asyncio.gather(speak_task, return_exceptions=True)
                         raise
 
-                    if position + 1 >= total:
-                        break
-                    kind, item = await queue.get()
-                    if kind == "error":
-                        raise item
-                    if kind != "audio":
-                        raise _StageFailure(
-                            "tts", "TTS segments ended before the reply was complete"
-                        )
-                    current = item
-                    position += 1
+                    if played_system or (playback_mode == "browser" and avatar_ok):
+                        played_frames = len(pcm) // (channels * sample_width)
         finally:
-            if not producer.done():
-                producer.cancel()
-            await asyncio.gather(producer, return_exceptions=True)
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
+        if played_frames and not (played_system or (playback_mode == "browser" and avatar_ok)):
+            run["playback_resume_seconds"] = played_frames / sample_rate
         combined = wav_from_pcm(
             bytes(pcm),
             sample_rate,
@@ -1743,7 +1726,6 @@ class PipelineManager:
             "playback_error": playback_error,
             "avatar_ok": avatar_ok,
             "avatar_error": avatar_error,
-            "segments": total,
         }
 
     async def _execute_inner(self, run: dict[str, Any]) -> None:
@@ -1805,13 +1787,25 @@ class PipelineManager:
             except Exception:  # noqa: BLE001
                 logger.exception("Could not prepare Avatar capabilities for the LLM")
         chat_kwargs: dict[str, Any] = {"on_delta": on_delta}
+        pipeline = self._config["pipeline"]
+        if getattr(llm_adapter, "supports_avatar_control", False) and pipeline.get("tts_streaming", True):
+            if avatar_context is None:
+                avatar_context = {"actions": [], "voices": await self._tts_voice_choices()}
+            avatar_context["timeline"] = True
         if avatar_context is not None:
             chat_kwargs["avatar"] = avatar_context
         try:
             result = await llm_adapter.chat(transcript, **chat_kwargs)
         except Exception as exc:  # noqa: BLE001
             raise _StageFailure("llm", _error_text(exc)) from exc
+        raw_avatar = _result_field(result, "avatar", {}) or {}
+        timeline = performance_segments(
+            raw_avatar.get("segments") if isinstance(raw_avatar, dict) else None,
+            avatar_context, clean=bool(pipeline.get("clean_tts_text")),
+        )
         reply = str(_result_field(result, "content", "") or "").strip()
+        if not reply and timeline:
+            reply = joined_lines(timeline)
         if not reply:
             raise _StageFailure("llm", "LLM returned an empty reply")
         run["reply"] = reply
@@ -1822,12 +1816,11 @@ class PipelineManager:
         usage = _result_field(result, "usage", {}) or {}
         run["usage"] = usage if isinstance(usage, dict) else {}
 
-        raw_avatar = _result_field(result, "avatar", {}) or {}
         speech_override = ""
         voice_override = ""
         speed_override: float | None = None
         actions: list[dict[str, str]] = []
-        if isinstance(raw_avatar, dict):
+        if not timeline and isinstance(raw_avatar, dict):
             raw_speech = raw_avatar.get("speech")
             if isinstance(raw_speech, dict):
                 speech_override = str(raw_speech.get("text") or "").strip()
@@ -1844,7 +1837,12 @@ class PipelineManager:
                     name = str(item.get("name") or "").strip()
                     if kind in ("expression", "motion") and name:
                         actions.append({"type": kind, "name": name})
-        if actions or speech_override or voice_override or speed_override is not None:
+        if timeline:
+            # Segment-local cues are authoritative; never apply the first cue to every line.
+            speech_override = joined_lines(timeline)
+            actions = [cue for part in timeline for cue in part["actions"]]
+            run["avatar"] = {"segments": timeline, "actions": actions}
+        elif actions or speech_override or voice_override or speed_override is not None:
             avatar_record: dict[str, Any] = {"actions": actions}
             if speech_override:
                 avatar_record["speech_text"] = speech_override
@@ -1858,11 +1856,10 @@ class PipelineManager:
         self._start_stage(run, "tts")
         if not modules["tts"].get("enabled"):
             raise _StageFailure("tts", "TTS module is disabled")
-        pipeline = self._config["pipeline"]
         playback_mode = str(pipeline.get("tts_playback") or "system").strip().lower()
         clean_speech = bool(pipeline.get("clean_tts_text"))
         speech_source = speech_override or reply
-        speech_text = clean_for_speech(speech_source) if clean_speech else speech_source
+        speech_text = clean_for_speech(speech_source) if clean_speech and not timeline else speech_source
         if not speech_text:
             speech_text = clean_for_speech(reply) if clean_speech else reply
         if not speech_text:
@@ -1884,68 +1881,33 @@ class PipelineManager:
         stream_method = getattr(tts_adapter, "synth_stream", None)
         audio = b""
         stream_used = False
-        segmented_used = False
         segmented_result: dict[str, Any] | None = None
         played_system = False
         playback_error = ""
 
-        segments: list[str] = []
-        if (
-            avatar_active
-            and bool(pipeline.get("tts_streaming", True))
-            and playback_mode in ("system", "browser")
-        ):
-            segments = split_speech_segments(speech_text)
-            if len(segments) > 1:
-                try:
-                    first_audio = await self._synthesize_speech_audio(
-                        tts_adapter,
-                        segments[0],
-                        voice=voice_override or None,
-                        speed=speed_override,
-                    )
-                    segmented_result = await self._segmented_avatar_speech(
-                        tts_adapter,
-                        avatar_adapter,
-                        run_id=str(run["id"]),
-                        speech_text=speech_text,
-                        segments=segments,
-                        first_audio=first_audio,
-                        voice=voice_override or None,
-                        speed=speed_override,
-                        playback_mode=playback_mode,
-                        actions=actions,
-                    )
-                except _StageFailure as exc:
-                    logger.warning(
-                        "Segmented TTS failed, falling back to full synthesis: %s",
-                        exc.message,
-                    )
-                    run["tts_segment_fallback"] = True
-                    segments = []
-                    segmented_result = None
-                    audio = b""
-                    played_system = False
-                    playback_error = ""
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Segmented TTS failed, falling back to full synthesis: %s",
-                        _error_text(exc),
-                    )
-                    run["tts_segment_fallback"] = True
-                    segments = []
-                    segmented_result = None
-                    audio = b""
-                    played_system = False
-                    playback_error = ""
-                else:
-                    audio = bytes(segmented_result["audio"])
-                    played_system = bool(segmented_result["played_system"])
-                    playback_error = str(segmented_result.get("playback_error") or "")
-                    segmented_used = True
+        segments = timeline
+        if not timeline and avatar_active and pipeline.get("tts_streaming", True):
+            # Legacy adapters have no performance plan. Do not hard-cut an Animus
+            # reply when the model declined to return a valid timeline.
+            if not (avatar_context and avatar_context.get("timeline")):
+                lines = split_speech_segments(speech_text)
+                if len(lines) > 1:
+                    segments = [
+                        {"text": line, "voice": voice_override or None, "speed": speed_override,
+                         "actions": actions if i == 0 else []}
+                        for i, line in enumerate(lines)
+                    ]
+        if segments:
+            segmented_result = await self._segmented_speech(
+                tts_adapter, avatar_adapter if avatar_active else None,
+                run=run, segments=segments, playback_mode=playback_mode,
+            )
+            audio = segmented_result["audio"]
+            played_system = segmented_result["played_system"]
+            playback_error = segmented_result["playback_error"]
 
         if (
-            not segmented_used
+            segmented_result is None
             and playback_mode == "system"
             and bool(pipeline.get("tts_streaming", True))
             and callable(stream_method)
@@ -2047,11 +2009,10 @@ class PipelineManager:
             run.pop("playback_error", None)
         if stream_used:
             run["tts_streaming"] = True
-        if segmented_used:
+        if segmented_result is not None:
             run["tts_segmented"] = True
             run["tts_segments"] = len(segments)
-        if segmented_used:
-            detail = "Segmented WAV"
+            detail = "Performance timeline" if timeline else "Segmented WAV"
         else:
             detail = "PCM stream" if stream_used else "WAV"
         self._finish_stage(run, "tts", detail)

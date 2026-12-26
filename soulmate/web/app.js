@@ -376,7 +376,9 @@
     if (run.audio_output === 'system') badges.push('<span class="tiny-badge">系统播放</span>');
     if (run.audio_output === 'avatar') badges.push('<span class="tiny-badge">Avatar 播放</span>');
     if (run.tts_streaming) badges.push('<span class="tiny-badge">流式合成</span>');
-    if (run.tts_segmented) {
+    if (run.avatar?.segments?.length) {
+      badges.push(`<span class="tiny-badge">表演时间线 · ${run.avatar.segments.length} 段</span>`);
+    } else if (run.tts_segmented) {
       const count = Number(run.tts_segments);
       badges.push(count > 1 ? `<span class="tiny-badge">分句合成 ${count} 段</span>` : '<span class="tiny-badge">分句合成</span>');
     }
@@ -463,6 +465,20 @@
     return `<div class="stage-flow${compact ? ' compact' : ''}">${items}</div>`;
   }
 
+  function timelineHtml(run) {
+    const parts = run.avatar?.segments;
+    if (!Array.isArray(parts) || !parts.length || !run.output_audio_url) return '';
+    const rows = parts.map((part) => {
+      const ms = Number(part.start_ms) || 0;
+      const stamp = `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`;
+      const cues = [part.voice, part.speed && `${part.speed}×`, ...(part.actions || []).map(a => a.name)];
+      return `<button type="button" data-beat-ms="${ms}" title="从这里回放语音">
+        <time>${stamp}</time><span>${esc(part.text)}</span><small>${esc(cues.filter(Boolean).join(' · '))}</small>
+      </button>`;
+    }).join('');
+    return `<details class="performance"><summary>表演时间线 · ${parts.length} 段</summary>${rows}</details>`;
+  }
+
   function runCardHtml(run) {
     const transcript = run.transcript || run.transcript_raw || (run.input && run.input.text) || '';
     const reply = run.reply || run.partial_reply || '';
@@ -474,12 +490,12 @@
     if (transcript || !isTerminal(run.status)) body.push(`<div class="message-box prompt"><span class="message-label">${run.origin === 'panel_text' ? '输入' : '识别'}</span><div class="transcript-text">${transcript ? lines(transcript) : '等待转写…'}</div></div>`);
     if (reply || !isTerminal(run.status)) body.push(`<div class="message-box reply"><span class="message-label">SoulMate</span><div class="reply-text${run.reply ? '' : ' partial'}">${reply ? lines(reply) : '等待回复…'}</div></div>`);
     if (run.error) body.push(`<div class="run-error">${esc(run.error)}</div>`);
-    return `<article class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc((transcript || '等待输入').slice(0, 44))}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span>${run.model ? `<span class="tiny-badge">${esc(run.model)}</span>` : ''}${playbackBadges(run)}</div>${stageHtml(run, true)}${body.join('')}${audio}</article>`;
+    return `<article class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc((transcript || '等待输入').slice(0, 44))}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span>${run.model ? `<span class="tiny-badge">${esc(run.model)}</span>` : ''}${playbackBadges(run)}</div>${stageHtml(run, true)}${body.join('')}${timelineHtml(run)}${audio}</article>`;
   }
 
   async function loadAudio(el, url) {
-    if (!url || el.dataset.loaded === '1') return;
     if (el._audioLoad) return el._audioLoad;
+    if (!url || el.dataset.loaded === '1') return;
     el.dataset.loaded = '1';
     el._audioLoad = (async () => {
       try {
@@ -916,7 +932,7 @@ function renderModuleTabs() {
         <div class="field"><span class="field-label">最大音频 (MB)</span><input type="number" name="max_audio_mb" min="1" max="200" value="${esc(p.max_audio_mb)}"></div>
         <div class="field"><span class="field-label">最大输入文本长度</span><input type="number" name="max_text_chars" min="100" max="20000" value="${esc(p.max_text_chars)}"></div>
         <div class="field"><label class="check-line"><input type="checkbox" name="clean_tts_text" ${p.clean_tts_text ? 'checked' : ''}><span>合成前清理 Markdown / HTML</span></label></div>
-        <div class="field"><label class="check-line"><input type="checkbox" name="tts_streaming" ${p.tts_streaming ? 'checked' : ''}><span>流式合成并立即播放</span><small>CosyVoice 边生成边输出 PCM；Avatar 渲染页就绪时改为分句合成，首句完成即播放；不支持时自动回退完整 WAV。</small></label></div>
+        <div class="field"><label class="check-line"><input type="checkbox" name="tts_streaming" ${p.tts_streaming ? 'checked' : ''}><span>流式合成并立即播放</span><small>优先按 Animus 表演时间线逐段合成，首段完成即播放；关闭后整段合成。</small></label></div>
         <div class="field"><span class="field-label">语音播放方式</span><select name="tts_playback"><option value="system" ${p.tts_playback === 'system' ? 'selected' : ''}>系统播放器（本机扬声器，推荐）</option><option value="browser" ${p.tts_playback === 'browser' ? 'selected' : ''}>浏览器</option></select><div class="help">系统播放器不依赖浏览器在线；系统播放失败时才回退到浏览器，并在运行记录里保留完整 WAV。</div></div>
         <div class="field is-full"><label class="check-line"><input type="checkbox" name="auto_launch_modules" ${p.auto_launch_modules ? 'checked' : ''}><span>启动 SoulMate 时自动拉起未运行的本地模块</span><small>只处理已启用、支持本地启动且配置了项目路径的模块；端口已在监听时不会重复启动。</small></label></div>
         <div class="field is-full"><button class="btn btn-primary" type="submit">保存管线偏好</button></div>
@@ -1181,6 +1197,7 @@ function renderStudioRecent() {
     state.autoplayed.add(run.id);
     try {
       await loadAudio(audio, run.output_audio_url);
+      if (run.playback_resume_seconds) audio.currentTime = run.playback_resume_seconds;
       await audio.play();
     } catch (err) {
       toast('浏览器阻止了自动播放，请点击音频的播放按钮。');
@@ -1572,7 +1589,21 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     loadRemote(role);
   }
 
-function onClick(event) {
+  async function playFromBeat(button) {
+    const audio = button.closest('.run-card').querySelector('.output-audio');
+    if (!audio) return;
+    try {
+      await loadAudio(audio, audio.dataset.audioUrl);
+      audio.currentTime = Number(button.dataset.beatMs) / 1000;
+      await audio.play();
+    } catch {
+      toast('无法从这一段回放，请使用下方播放器。', 'error');
+    }
+  }
+
+  function onClick(event) {
+    const beat = event.target.closest('[data-beat-ms]');
+    if (beat) { playFromBeat(beat); return; }
     const viewTarget = event.target.closest('[data-view]');
     if (viewTarget) { navigate(viewTarget.dataset.view); return; }
     if (event.target.closest('#sidebar-offload-toggle')) { toggleOffload(); return; }

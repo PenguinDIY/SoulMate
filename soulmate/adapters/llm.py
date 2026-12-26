@@ -159,11 +159,16 @@ class AnimusAdapter(BaseAdapter):
         elif avatar_events:
             speech: dict[str, Any] = {}
             actions: list[Any] = []
+            segments: list[Any] = []
             for event in avatar_events:
+                if isinstance(event.get("segments"), list):
+                    segments.extend(event["segments"])
                 if isinstance(event.get("speech"), dict):
                     speech.update(event["speech"])
                 if isinstance(event.get("actions"), list):
                     actions.extend(event["actions"])
+            if segments:
+                avatar_plan["segments"] = segments
             if speech:
                 avatar_plan["speech"] = speech
             if actions:

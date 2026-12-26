@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 
 from soulmate.adapters.base import ASRResult, AdapterError, HealthResult, LLMResult, TTSChunk, TTSResult
 from soulmate.adapters.tts import CosyVoiceAdapter
+from soulmate.adapters.llm import AnimusAdapter
 from soulmate.adapters.wake import ManualWakeAdapter, PollResult, WakeRecording
 from soulmate.playback import PlaybackError
 from soulmate.app import create_app
@@ -326,7 +327,7 @@ class GateSecondSegmentTTS(FakeTTS):
 
 
 class FlakyFirstSegmentTTS(FakeTTS):
-    """Fails the first sentence request but succeeds for full synthesis."""
+    """Fails the first sentence request but succeeds on retry."""
 
     async def synth(self, text, *, voice=None, speed=None):
         self.texts.append(text)
@@ -338,7 +339,7 @@ class FlakyFirstSegmentTTS(FakeTTS):
 
 
 class FlakySecondSegmentTTS(FakeTTS):
-    """Fails a follow-up sentence, then succeeds when the whole reply is retried."""
+    """Fails a follow-up sentence, then succeeds when that segment is retried."""
 
     async def synth(self, text, *, voice=None, speed=None):
         self.texts.append(text)
@@ -1394,6 +1395,7 @@ def test_avatar_reply_controls_speech_and_actions(tmp_path, monkeypatch):
             {"type": "motion", "name": "wave"},
         ]
         assert llm.avatar_contexts and llm.avatar_contexts[0] == {
+            "timeline": True,
             "actions": [
                 {"name": "smile", "type": "expression", "description": "微笑"},
                 {"name": "wave", "type": "motion", "description": "挥手"},
@@ -1446,7 +1448,7 @@ def test_segmented_avatar_speech_starts_before_all_segments_are_synthesized(
             assert first_speak is not None, (
                 "speech did not start while the next segment was still synthesizing"
             )
-            assert first_speak["text"] == "第一句。第二句！"
+            assert first_speak["text"] == "第一句。"
             assert first_speak["audio"]
             assert first_speak["muted"] is True
             assert len(played) == 1
@@ -1466,15 +1468,15 @@ def test_segmented_avatar_speech_starts_before_all_segments_are_synthesized(
         assert len(played) == 2
         speaks = [command for command in avatar.commands if command.get("type") == "speak"]
         assert [command["text"] for command in speaks] == [
-            "第一句。第二句！",
-            "第一句。第二句！",
+            "第一句。",
+            "第二句！",
         ]
         audio = client.get(run["output_audio_url"]).content
         with wave.open(io.BytesIO(audio), "rb") as reader:
             assert reader.getnframes() == 6400
 
 
-def test_segmented_avatar_speech_falls_back_when_first_segment_fails(tmp_path, monkeypatch):
+def test_segmented_avatar_speech_retries_first_clip(tmp_path, monkeypatch):
     store = make_store(tmp_path)
     tts = FlakyFirstSegmentTTS()
     llm = FakeLLM(content="第一句。第二句！")
@@ -1491,14 +1493,13 @@ def test_segmented_avatar_speech_falls_back_when_first_segment_fails(tmp_path, m
         assert response.status_code == 200, response.text
         run = wait_for_run(client, response.json()["run"]["id"])
         assert run["status"] == "succeeded", run
-        assert tts.texts == ["第一句。", "第一句。第二句！"]
-        assert run["tts_segment_fallback"] is True
-        assert "tts_segmented" not in run
+        assert tts.texts == ["第一句。", "第一句。", "第二句！"]
+        assert run["tts_segment_retries"] == [1]
+        assert run["tts_segmented"] is True
         assert run["audio_output"] == "system"
         speaks = [command for command in avatar.commands if command.get("type") == "speak"]
-        assert len(speaks) == 1
-        assert speaks[0]["text"] == "第一句。第二句！"
-        assert len(played) == 1
+        assert [s["text"] for s in speaks] == ["第一句。", "第二句！"]
+        assert len(played) == 2
 
 
 def test_segmented_avatar_speech_plays_in_browser_mode(tmp_path, monkeypatch):
@@ -1552,7 +1553,7 @@ def test_avatar_uses_full_synthesis_when_tts_streaming_is_disabled(tmp_path, mon
         assert len(played) == 1
 
 
-def test_segmented_avatar_speech_falls_back_when_a_later_segment_fails(tmp_path, monkeypatch):
+def test_segmented_avatar_speech_retries_only_failed_clip(tmp_path, monkeypatch):
     store = make_store(tmp_path)
     tts = FlakySecondSegmentTTS()
     llm = FakeLLM(content="第一句。第二句！")
@@ -1569,14 +1570,14 @@ def test_segmented_avatar_speech_falls_back_when_a_later_segment_fails(tmp_path,
         assert response.status_code == 200, response.text
         run = wait_for_run(client, response.json()["run"]["id"])
         assert run["status"] == "succeeded", run
-        assert tts.texts == ["第一句。", "第二句！", "第一句。第二句！"]
-        assert run["tts_segment_fallback"] is True
-        assert "tts_segmented" not in run
+        assert tts.texts == ["第一句。", "第二句！", "第二句！"]
+        assert run["tts_segment_retries"] == [2]
+        assert run["tts_segmented"] is True
         assert run["audio_output"] == "system"
         speaks = [command for command in avatar.commands if command.get("type") == "speak"]
         assert [command["text"] for command in speaks] == [
-            "第一句。第二句！",
-            "第一句。第二句！",
+            "第一句。",
+            "第二句！",
         ]
         assert len(played) == 2
 
@@ -2258,3 +2259,136 @@ def test_launch_endpoint_validates_and_returns_launch_info(tmp_path, monkeypatch
         assert launched["detached"] is True
         assert launched["state"] == "running"
 
+
+
+@pytest.mark.parametrize("playback", ["system", "browser"])
+def test_performance_timeline_preserves_beats_and_cues(tmp_path, playback):
+    store = make_store(tmp_path)
+    store.update({"pipeline": {"tts_playback": playback}})
+    smile = {"type": "expression", "name": "smile"}
+    wave = {"type": "motion", "name": "wave"}
+    lines = ["回来啦！今天还好吗？", "先别忙，坐一会儿，", "我陪你。"]
+    llm = AvatarLLM(content="".join(lines), avatar={"segments": [
+        {"text": lines[0], "voice": "voiceA", "speed": 1.1, "actions": [smile, wave]},
+        {"text": lines[1], "voice": "voiceB", "speed": 0.9, "actions": [smile]},
+        {"text": lines[2], "voice": "unknown", "speed": 3, "actions": [{"type": "motion", "name": "bad"}]},
+    ]})
+    tts, avatar = FakeTTS(), FakeAvatar(ready=True)
+    with TestClient(make_app(store, {"llm": llm, "tts": tts, "avatar": avatar})) as client:
+        result = client.post("/api/pipeline/text", json={"text": "我回来啦"})
+        run = wait_for_run(client, result.json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert tts.texts == lines
+        assert tts.speed_calls == [1.1, 0.9, 2.0]
+        assert tts.voice_calls == ["voiceA", "voiceB", None]
+        commands = [c for c in avatar.commands if c["type"] == "speak"]
+        assert [c["text"] for c in commands] == lines
+        assert [c.get("actions", []) for c in commands] == [[smile, wave], [smile], []]
+        assert all(c["muted"] == (playback == "system") for c in commands)
+        assert [s["start_ms"] for s in run["avatar"]["segments"]] == [0, 200, 400]
+        assert run["tts_segments"] == 3
+        assert wav_duration(client.get(run["output_audio_url"]).content) == pytest.approx(0.6)
+
+
+def test_timeline_without_avatar_and_without_visible_body(tmp_path):
+    store = make_store(tmp_path)
+    store.update({"modules": {"avatar": {"enabled": False}}})
+    llm = AvatarLLM(content="", avatar={"segments": [{"text": "慢一点，"}, {"text": "不着急。"}]})
+    tts = FakeTTS()
+    with TestClient(make_app(store, {"llm": llm, "tts": tts})) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert llm.avatar_contexts[0]["actions"] == []
+        assert run["reply"] == "慢一点，不着急。"
+        assert tts.texts == ["慢一点，", "不着急。"]
+        assert run["audio_output"] == "system"
+
+
+@pytest.mark.parametrize("segments", [[], [{"text": "漏掉了后文"}, {}], [{"text": "x"}] * 33])
+def test_bad_or_missing_timeline_does_not_hard_cut_animus_reply(tmp_path, segments):
+    store = make_store(tmp_path)
+    body = "第一句。" + "长段落" * 30 + "！"
+    llm = AvatarLLM(content=body, avatar={"segments": segments})
+    tts = FakeTTS()
+    with TestClient(make_app(store, {"llm": llm, "tts": tts, "avatar": FakeAvatar(ready=True)})) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "succeeded"
+        assert tts.texts == [body]
+
+
+@pytest.mark.parametrize("with_done_plan", [False, True])
+def test_animus_sse_timeline_not_duplicated(with_done_plan):
+    segments = [{"text": "Hello, "}, {"text": "world!"}]
+    def respond(request):
+        assert json.loads(request.content)["avatar"]["timeline"]
+        events = [("avatar", {"segments": [segment]}) for segment in segments]
+        done = {"content": "Hello, world!"}
+        if with_done_plan:
+            done["avatar"] = {"segments": segments}
+        events.append(("done", done))
+        return httpx.Response(200, text="".join(
+            f"event: {kind}\ndata: {json.dumps(value)}\n\n" for kind, value in events
+        ))
+    async def chat():
+        adapter = AnimusAdapter({"base_url": "http://animus.test", "options": {"session_mode": "new"}})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            adapter._http = http
+            return await adapter.chat("Hi", avatar={"timeline": True})
+    result = asyncio.run(chat())
+    assert result.avatar["segments"] == segments
+
+
+def test_timeline_does_not_restart_when_playback_falls_back(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    lines = ["别急，", "深呼吸。", "慢慢来。"]
+    llm = AvatarLLM(content="".join(lines), avatar={"segments": [{"text": line} for line in lines]})
+    attempts = []
+
+    def play(path, wait=True):
+        attempts.append(path)
+        if len(attempts) == 2:
+            raise PlaybackError("device lost")
+
+    monkeypatch.setattr(pipeline_module, "play_wav_file", play)
+    tts = FakeTTS()
+    with TestClient(make_app(store, {"llm": llm, "tts": tts, "avatar": FakeAvatar(ready=False)})) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["audio_output"] == "browser"
+        assert run["playback_resume_seconds"] == pytest.approx(0.2)
+        assert len(attempts) == 2
+        assert tts.texts == lines
+
+
+def test_timeline_disabled_keeps_full_reply(tmp_path):
+    store = make_store(tmp_path)
+    store.update({"pipeline": {"tts_streaming": False}})
+    llm = AvatarLLM(content="早安！吃早餐了吗？", avatar={"segments": [{"text": "早安！"}, {"text": "吃早餐了吗？"}]})
+    tts = FakeTTS()
+    with TestClient(make_app(store, {"llm": llm, "tts": tts, "avatar": FakeAvatar(ready=True)})) as client:
+        response = client.post("/api/pipeline/text", json={"text": "早"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert not llm.avatar_contexts[0].get("timeline")
+        assert "tts_segmented" not in run
+        assert tts.texts == [llm.content]
+
+
+def test_permanent_timeline_failure_stops_at_bad_segment(tmp_path):
+    class BrokenTTS(FakeTTS):
+        async def synth(self, text, **kwargs):
+            result = await super().synth(text, **kwargs)
+            if text == "第二段":
+                raise AdapterError("bad clip")
+            return result
+
+    lines = ["第一段", "第二段", "第三段"]
+    llm = AvatarLLM(content="".join(lines), avatar={"segments": [{"text": line} for line in lines]})
+    tts, avatar = BrokenTTS(), FakeAvatar(ready=True)
+    with TestClient(make_app(make_store(tmp_path), {"llm": llm, "tts": tts, "avatar": avatar})) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "failed"
+        assert "2/3" in run["error"]
+        assert tts.texts == ["第一段", "第二段", "第二段"]
+        assert [c["text"] for c in avatar.commands if c["type"] == "speak"] == ["第一段"]
