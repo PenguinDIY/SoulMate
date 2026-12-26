@@ -2454,3 +2454,90 @@ def test_single_module_control_guards(tmp_path, monkeypatch):
         monkeypatch.setattr(pipeline_module, "find_service_processes", lambda *_: [])
         monkeypatch.setattr(pipeline_module, "_tcp_listening", lambda *_: True)
         assert client.post("/api/modules/asr/restart").status_code == 400
+
+
+# ---------- voice output preferences ----------
+
+
+def test_output_preferences_migrate_and_preserve_module_options(tmp_path):
+    legacy = normalize_config({"pipeline": {"tts_streaming": False}})
+    assert legacy["pipeline"]["tts_timeline"] is False
+    store = make_store(tmp_path)
+    store.update({"modules": {"tts": {"options": {"timeout_seconds": 240}}}})
+    store.update({
+        "pipeline": {"tts_timeline": True, "tts_streaming": False, "tts_prefetch": False},
+        "modules": {"tts": {"options": {"voice": "voiceB", "speed": 0.95}}},
+    })
+    store.update({"pipeline": {"retain_runs": 50}})
+    saved = SettingsStore(store.data_dir).config
+    assert saved["pipeline"]["tts_timeline"] is True
+    assert saved["pipeline"]["tts_streaming"] is False
+    assert saved["pipeline"]["tts_prefetch"] is False
+    assert saved["modules"]["tts"]["options"] == {
+        "voice": "voiceB", "speed": 0.95, "timeout_seconds": 240,
+    }
+    with pytest.raises(ValueError):
+        store.update({"pipeline": {"tts_actions": "invalid"}})
+
+
+@pytest.mark.parametrize("mode", ["system", "browser", "manual"])
+def test_output_rules_limit_overrides_and_playback(tmp_path, monkeypatch, mode):
+    store = make_store(tmp_path, pipeline={
+        "tts_timeline": True, "tts_streaming": False, "tts_playback": mode,
+        "tts_dynamic_voice": False, "tts_dynamic_speed": False, "tts_actions": False,
+    })
+    cue = {"type": "motion", "name": "wave"}
+    llm = AvatarLLM(content="你好！慢慢说。", avatar={"segments": [
+        {"text": "你好！", "voice": "voiceA", "actions": [cue], "speed": 1.25},
+        {"text": "慢慢说。", "voice": "voiceB", "speed": 0.85},
+    ]})
+    avatar, tts = FakeAvatar(ready=True), FakeTTS()
+    played = []
+    monkeypatch.setattr(pipeline_module, "play_wav_file", lambda path, wait: played.append(path))
+    with TestClient(make_app(store, {"llm": llm, "tts": tts, "avatar": avatar})) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert llm.avatar_contexts == [{"timeline": True, "actions": [], "voices": []}]
+        assert tts.texts == ["你好！", "慢慢说。"]
+        assert tts.voice_calls == tts.speed_calls == [None, None]
+        commands = [c for c in avatar.commands if c["type"] == "speak"]
+        assert len(commands) == (0 if mode == "manual" else 2)
+        assert all("actions" not in command for command in commands)
+        assert len(played) == (2 if mode == "system" else 0)
+        assert run["audio_output"] == ("avatar" if mode == "browser" else mode)
+        assert wav_duration(client.get(run["output_audio_url"]).content) == pytest.approx(0.4)
+
+
+def test_output_pcm_without_timeline_or_avatar(tmp_path, monkeypatch):
+    store = make_store(tmp_path, pipeline={"tts_streaming": True, "tts_timeline": False, "tts_avatar": False})
+    llm = AvatarLLM(content="你好。", avatar={"segments": [{"text": "不应朗读"}]})
+    tts, avatar = FakeStreamingTTS(), FakeAvatar(ready=True)
+    monkeypatch.setattr(pipeline_module, "open_stream_player", FakeStreamPlayer)
+    with TestClient(make_app(store, {"llm": llm, "tts": tts, "avatar": avatar})) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert llm.avatar_contexts == [None]
+        assert run["tts_streaming"] is True and tts.texts == ["你好。"]
+        assert not any(c["type"] == "speak" for c in avatar.commands)
+
+
+def test_output_disabled_prefetch_waits_for_previous_ack(tmp_path):
+    store = make_store(tmp_path, pipeline={"tts_prefetch": False, "tts_playback": "browser"})
+    tts = FakeTTS()
+    events = []
+
+    class TrackingAvatar(FakeAvatar):
+        async def command(self, payload, **kwargs):
+            if payload["type"] == "speak":
+                await asyncio.sleep(0)
+                events.append(list(tts.texts))
+            return await super().command(payload, **kwargs)
+
+    llm = AvatarLLM(content="一。二。", avatar={"segments": [{"text": "一。"}, {"text": "二。"}]})
+    app = make_app(store, {"llm": llm, "tts": tts, "avatar": TrackingAvatar(ready=True)})
+    with TestClient(app) as client:
+        response = client.post("/api/pipeline/text", json={"text": "你好"})
+        run = wait_for_run(client, response.json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert events == [["一。"], ["一。", "二。"]]

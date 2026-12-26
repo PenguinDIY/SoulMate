@@ -16,6 +16,7 @@
   const VIEW_META = {
     overview: ['总览', '语音链路与运行状态'],
     studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过语音链路。'],
+    output: ['语音输出', '管理对话的合成与播放方式。条件播报不受这里的播放设置影响。'],
     modules: ['模块管理', '统一管理五个项目的连接、参数与远端设置。'],
     announcements: ['条件语句', '在服务启动/退出与 CosyVoice 显存搬运时，播放你为每个条件配置的语句。'],
     runs: ['运行记录', '每一次语音的来龙去脉都保存在本地。']
@@ -326,6 +327,7 @@
   }
 
   function navigate(view) {
+    if (state.view === 'modules' && view === 'output') captureModuleForm(state.selectedRole);
     state.view = VIEW_META[view] ? view : 'overview';
     $$('.nav-btn').forEach((btn) => {
       const active = btn.dataset.view === state.view;
@@ -348,6 +350,7 @@
       renderPipelinePanel();
       loadRemote(state.selectedRole);
     }
+    if (state.view === 'output' && state.loaded) renderOutput();
     if (state.view === 'announcements') renderAnnouncements();
     if (state.view === 'runs') renderRuns();
     if (window.scrollY > 0) $('#main').scrollIntoView({ behavior: 'instant' });
@@ -381,6 +384,7 @@
     const badges = [];
     if (run.audio_output === 'system') badges.push('<span class="tiny-badge">系统播放</span>');
     if (run.audio_output === 'avatar') badges.push('<span class="tiny-badge">Avatar 播放</span>');
+    if (run.audio_output === 'manual') badges.push('<span class="tiny-badge">手动回放</span>');
     if (run.tts_streaming) badges.push('<span class="tiny-badge">流式合成</span>');
     if (run.avatar?.segments?.length) {
       badges.push(`<span class="tiny-badge">表演时间线 · ${run.avatar.segments.length} 段</span>`);
@@ -552,7 +556,8 @@ function renderModuleTabs() {
     const health = healthFor(role);
     if (!meta || !draft) return;
     const kinds = meta.kinds.map((item) => `<option value="${esc(item.kind)}" ${item.kind === draft.kind ? 'selected' : ''}>${esc(item.label)}</option>`).join('');
-    const options = JSON.stringify(draft.options || {}, null, 2);
+    const options = JSON.stringify(draft.options || {}, (key, value) =>
+      role === 'tts' && ['voice', 'speed'].includes(key) ? undefined : value, 2);
     const apiHint = draft.has_api_key ? `已保存：${esc(draft.api_key_preview || '')}。留空保持不变。` : '未设置。仅在反向代理要求鉴权时填写。';
     const manual = draft.kind === 'manual';
     const launch = draft.launch || {};
@@ -606,7 +611,7 @@ function renderModuleTabs() {
           <div class="field is-full">
             <span class="field-label">管线选项（JSON）</span>
             <textarea name="options_json" spellcheck="false">${esc(options)}</textarea>
-            <div class="help">字段和取值随适配器变化，保存时会按当前适配器校验。</div>
+            ${role === 'tts' ? '<button type="button" class="text-btn" data-view="output">在语音输出中设置音色、语速和播放方式 →</button>' : '<div class="help">字段和取值随适配器变化，保存时会按当前适配器校验。</div>'}
           </div>
         </div>
         <div class="module-actions">
@@ -674,6 +679,10 @@ function renderModuleTabs() {
     try {
       const parsed = JSON.parse(optionsText || '{}');
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (role === 'tts') {
+          delete parsed.voice;
+          delete parsed.speed;
+        }
         draft.options = parsed;
       }
     } catch (err) {
@@ -890,13 +899,7 @@ function renderModuleTabs() {
   }
 
   function remoteVoicesHtml(remote) {
-    const offloadBlock = remoteOffloadHtml(remote);
-    const voices = remote.voices || [];
-    if (!voices.length) {
-      return `${offloadBlock}<div class="remote-block"><div class="remote-note">CosyVoice 还没有已保存音色。请先在 CosyVoice WebUI 中保存一个音色。</div></div>`;
-    }
-    const chips = voices.map((voice) => `<button class="voice-chip" type="button" data-voice="${esc(voice)}">${esc(voice)}</button>`).join('');
-    return `${offloadBlock}<div class="remote-block"><div class="remote-title">可用音色</div><div class="voice-chips">${chips}</div><div class="remote-note">点击音色名会填入上方管线选项，保存后生效。</div></div>`;
+    return `${remoteOffloadHtml(remote)}<div class="remote-block"><button class="text-btn" type="button" data-view="output">前往语音输出选择音色 →</button></div>`;
   }
 
   async function loadRemote(role) {
@@ -937,9 +940,7 @@ function renderModuleTabs() {
         <div class="field"><span class="field-label">保留运行记录数</span><input type="number" name="retain_runs" min="1" max="1000" value="${esc(p.retain_runs)}"></div>
         <div class="field"><span class="field-label">最大音频 (MB)</span><input type="number" name="max_audio_mb" min="1" max="200" value="${esc(p.max_audio_mb)}"></div>
         <div class="field"><span class="field-label">最大输入文本长度</span><input type="number" name="max_text_chars" min="100" max="20000" value="${esc(p.max_text_chars)}"></div>
-        <div class="field"><label class="check-line"><input type="checkbox" name="clean_tts_text" ${p.clean_tts_text ? 'checked' : ''}><span>合成前清理 Markdown / HTML</span></label></div>
-        <div class="field"><label class="check-line"><input type="checkbox" name="tts_streaming" ${p.tts_streaming ? 'checked' : ''}><span>流式合成并立即播放</span><small>优先按 Animus 表演时间线逐段合成，首段完成即播放；关闭后整段合成。</small></label></div>
-        <div class="field"><span class="field-label">语音播放方式</span><select name="tts_playback"><option value="system" ${p.tts_playback === 'system' ? 'selected' : ''}>系统播放器（本机扬声器，推荐）</option><option value="browser" ${p.tts_playback === 'browser' ? 'selected' : ''}>浏览器</option></select><div class="help">系统播放器不依赖浏览器在线；系统播放失败时才回退到浏览器，并在运行记录里保留完整 WAV。</div></div>
+        <div class="field"><button class="btn btn-ghost" type="button" data-view="output">语音输出设置 →</button></div>
         <div class="field is-full"><label class="check-line"><input type="checkbox" name="auto_launch_modules" ${p.auto_launch_modules ? 'checked' : ''}><span>启动 SoulMate 时自动拉起未运行的本地模块</span><small>只处理已启用、支持本地启动且配置了项目路径的模块；端口已在监听时不会重复启动。</small></label></div>
         <div class="field is-full"><button class="btn btn-primary" type="submit">保存管线偏好</button></div>
       </form>`;
@@ -1219,7 +1220,7 @@ function renderStudioRecent() {
     if (!run || run.status !== 'succeeded' || !run.output_audio_url) return;
     if (run.audio_output === 'system' || run.audio_output === 'avatar') return;
     if (state.view !== 'studio') return;
-    if (!$('#autoplay-toggle').checked) return;
+    if (!state.autoPlay || run.audio_output === 'manual') return;
     if (state.autoplayed.has(run.id)) return;
     const audio = $('#studio-run audio.output-audio');
     if (!audio) return;
@@ -1593,19 +1594,164 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     }
   }
 
-  function setModuleOption(key, value) {
-    if (state.view !== 'modules') return;
-    const role = state.selectedRole;
-    const field = $('#module-form [name="options_json"]');
-    const draft = state.drafts[role];
-    if (!field || !draft) return;
-    let options = {};
-    try { options = JSON.parse(field.value || '{}'); } catch (err) { options = clone(draft.options || {}); }
-    if (!options || typeof options !== 'object' || Array.isArray(options)) options = {};
-    options[key] = value;
-    field.value = JSON.stringify(options, null, 2);
-    draft.options = options;
-    toast('已填入 ' + key + '，保存模块配置后生效');
+  const outputRules = {
+    voice: [
+      ['tts_dynamic_voice', '允许动态音色', 'Animus 可在可用音色中选择，关闭后固定使用默认音色。'],
+      ['tts_dynamic_speed', '允许动态语速', '按台词调整语速，关闭后统一使用默认语速。'],
+    ],
+    playback: [
+      ['autoplay', '面板自动播放（备用）', '仅此浏览器 · 在语音实验页自动播放未由系统或 Avatar 播放的回复。'],
+      ['tts_streaming', '优先使用 PCM 流式播放', '仅用于系统扬声器、无分段且未同步 Avatar 的 CosyVoice 回复。'],
+    ],
+    synthesis: [
+      ['tts_timeline', '表演时间线', '由 Animus 按语意编排，逐段合成 WAV。其他模型在 Avatar 就绪时按标点分段。'],
+      ['tts_prefetch', '提前合成下一段', '播放当前段时准备下一段，减少段间等待。'],
+      ['clean_tts_text', '清理朗读文本', '合成前移除 Markdown、HTML 等标记。'],
+    ],
+    avatar: [
+      ['tts_avatar', '同步 Avatar 口型', '显示端就绪时，把每段台词和音频发送给虚拟形象。'],
+      ['tts_actions', '允许表情与动作', '关闭后只同步台词与口型，不执行对话动作。'],
+    ],
+  };
+  const outputFlags = Object.values(outputRules).flat().map(([key]) => key).filter(key => key !== 'autoplay');
+  let voicesRequest = 0;
+
+  function initOutputControls() {
+    for (const [group, rules] of Object.entries(outputRules)) {
+      $(`#${group}-rules`).innerHTML = rules.map(([key, label, help]) => `
+        <label class="switch-row output-rule">
+          <span><strong>${label}</strong><small>${help}</small></span>
+          <input type="checkbox" name="${key}" ${key === 'autoplay' ? 'id="autoplay-toggle"' : ''}>
+          <span class="switch-ui" aria-hidden="true"></span>
+        </label>`).join('');
+    }
+    $('#output-form').addEventListener('input', () => updateOutput(true));
+    $('#output-reset').addEventListener('click', () => renderOutput(true));
+    $('#refresh-voices').addEventListener('click', loadOutputVoices);
+  }
+
+  function renderOutput(reset = false) {
+    const form = $('#output-form');
+    const { pipeline, modules: { tts } } = state.config;
+    if (!reset && form.dataset.dirty && form.dataset.kind === tts.kind) {
+      updateOutput();
+      return;
+    }
+    delete form.dataset.dirty;
+    form.dataset.kind = tts.kind;
+    const fields = form.elements;
+    for (const key of outputFlags) fields[key].checked = pipeline[key];
+    fields.tts_playback.value = pipeline.tts_playback;
+    fields.voice.value = tts.options.voice || '';
+    fields.speed.value = tts.options.speed ?? 1;
+    fields.autoplay.checked = state.autoPlay;
+    $('#output-engine').textContent = (tts.kind === 'cosyvoice' ? 'CosyVoice' : 'OpenAI TTS') + (tts.enabled ? '' : ' · 已停用');
+    updateOutput();
+    loadOutputVoices();
+  }
+
+  async function loadOutputVoices() {
+    const id = ++voicesRequest;
+    const chips = $('#output-chips');
+    const list = $('#output-voices');
+    const button = $('#refresh-voices');
+    list.replaceChildren();
+    button.hidden = state.config.modules.tts.kind !== 'cosyvoice';
+    if (button.hidden) {
+      chips.textContent = '输入服务支持的音色名，留空使用 alloy。';
+      return;
+    }
+    button.disabled = true;
+    chips.textContent = '正在读取音色…';
+    try {
+      const remote = await request('/api/modules/tts/remote');
+      if (id !== voicesRequest) return;
+      const voices = (remote.voices || []).filter(v => typeof v === 'string' && v);
+      if (voices.length) {
+        list.innerHTML = voices.map(v => `<option value="${esc(v)}"></option>`).join('');
+        chips.innerHTML = voices.map(v => `<button class="voice-chip" type="button" data-voice="${esc(v)}">${esc(v)}</button>`).join('');
+        updateOutput();
+      } else {
+        chips.textContent = remote.health?.ok === false || remote.errors?.length
+          ? '音色服务暂不可用，仍可手动输入并保存。'
+          : '暂无可用音色，请先在 CosyVoice 中保存音色。';
+      }
+    } catch (err) {
+      if (id === voicesRequest) chips.textContent = '无法读取音色，仍可手动输入。';
+    } finally {
+      if (id === voicesRequest) button.disabled = false;
+    }
+  }
+
+  function updateOutput(dirty = false) {
+    const form = $('#output-form');
+    if (dirty) form.dataset.dirty = '1';
+    const f = form.elements;
+    const mode = f.tts_playback.value;
+    const manual = mode === 'manual';
+    const avatarEnabled = state.config.modules.avatar.enabled;
+    const sync = !manual && avatarEnabled && f.tts_avatar.checked;
+    const pcm = mode === 'system' && form.dataset.kind === 'cosyvoice';
+    f.tts_streaming.disabled = !pcm;
+    f.tts_prefetch.disabled = !f.tts_timeline.checked || manual || (mode === 'browser' && !sync);
+    f.tts_avatar.disabled = manual || !avatarEnabled;
+    f.tts_actions.disabled = !sync;
+    f.autoplay.disabled = manual;
+    $('#output-reset').disabled = !form.dataset.dirty;
+    $('#output-state').textContent = form.dataset.dirty ? '尚未保存' : '';
+    $('#speed-value').textContent = `${Number(f.speed.value).toFixed(2)}×`;
+    for (const chip of $$('#output-chips [data-voice]')) {
+      const selected = chip.dataset.voice === f.voice.value;
+      chip.classList.toggle('is-selected', selected);
+      chip.setAttribute('aria-pressed', String(selected));
+    }
+    const destination = {system: '系统扬声器', browser: '浏览器', manual: '手动回放'}[mode];
+    const timeline = f.tts_timeline.checked && (state.config.modules.llm.kind === 'animus' || sync);
+    let format = '完整 WAV';
+    if (timeline) format = '优先分段 WAV';
+    else if (pcm && f.tts_streaming.checked) format = sync ? 'WAV / PCM 自动选择' : '优先流式 PCM';
+    $('#output-route').textContent = `${format}  →  ${destination}${sync ? '  +  Avatar' : ''}`;
+    $('#playback-note').textContent = manual ? '只生成录音，不自动出声或驱动形象。在运行记录中手动播放。' :
+      mode === 'system' ? '由运行 SoulMate 的设备出声。系统播放失败时可由面板接续播放。' :
+      sync ? '优先由 Avatar 显示页播放。未就绪时由面板播放合并后的录音。' : '在语音实验页播放完整录音。需要自动出声时，请打开下方开关。';
+    $('#avatar-note').textContent = manual ? '手动回放模式不驱动虚拟形象。' : !avatarEnabled ? '请先在模块管理启用 Avatar。' :
+      sync ? '需要打开 Avatar 独立显示页。未就绪时仍会正常生成语音。' : '仅输出语音，不影响启动和退出时的形象表演。';
+  }
+
+  async function saveOutput(form) {
+    const f = form.elements;
+    const pipeline = {tts_playback: f.tts_playback.value};
+    for (const key of outputFlags) pipeline[key] = f[key].checked;
+    const options = {voice: f.voice.value.trim(), speed: Number(f.speed.value)};
+    const autoplay = f.autoplay.checked;
+    const submit = $('button[type="submit"]', form);
+    if (submit.disabled) return;
+    // A local autoplay change must not reinitialize the server's adapters and watcher.
+    const body = {};
+    if (Object.keys(pipeline).some(key => pipeline[key] !== state.config.pipeline[key])) body.pipeline = pipeline;
+    if (Object.keys(options).some(key => options[key] !== state.config.modules.tts.options[key])) {
+      body.modules = {tts: {options}};
+    }
+    submit.disabled = true;
+    form.inert = true;
+    try {
+      if (Object.keys(body).length) {
+        const data = await request('/api/config', {method: 'PUT', body});
+        state.config = data.config;
+      }
+      state.autoPlay = autoplay;
+      let message = '语音输出已保存';
+      try { localStorage.setItem('soulmate_autoplay', autoplay ? '1' : '0'); }
+      catch { message = '语音输出已保存，浏览器自动播放偏好仅本次有效'; }
+      renderOutput(true);
+      toast(message);
+      refreshStatus();
+    } catch (err) {
+      if (err.message !== '需要访问令牌') toast(err.message, 'error');
+    } finally {
+      form.inert = false;
+      submit.disabled = false;
+    }
   }
 
   function switchModule(role) {
@@ -1693,7 +1839,7 @@ async function remoteAction(role, payload, successText = '操作已完成') {
       return;
     }
     const voice = event.target.closest('[data-voice]');
-    if (voice) { setModuleOption('voice', voice.dataset.voice); return; }
+    if (voice) { $('#output-form').elements.voice.value = voice.dataset.voice; updateOutput(true); return; }
     if (event.target.closest('#refresh-runs')) { pollRuns(); return; }
     if (event.target.closest('#studio-refresh-runs')) { pollRuns(); renderStudioRecent(); return; }
   }
@@ -1745,15 +1891,17 @@ async function onSubmit(event) {
       }
       return;
     }
+    if (form.id === 'output-form') {
+      event.preventDefault();
+      await saveOutput(form);
+      return;
+    }
     if (form.id === 'pipeline-form') {
       event.preventDefault();
       const payload = {
         retain_runs: Number(form.elements.retain_runs.value),
         max_audio_mb: Number(form.elements.max_audio_mb.value),
         max_text_chars: Number(form.elements.max_text_chars.value),
-        clean_tts_text: form.elements.clean_tts_text.checked,
-        tts_streaming: form.elements.tts_streaming.checked,
-        tts_playback: form.elements.tts_playback.value,
         auto_launch_modules: form.elements.auto_launch_modules.checked,
       };
       try {
@@ -1806,11 +1954,6 @@ async function onSubmit(event) {
       const hint = $('#module-dirty-hint');
       if (hint) hint.textContent = '有未保存的更改';
     }
-    if (target.id === 'autoplay-toggle') {
-      state.autoPlay = target.checked;
-      try { localStorage.setItem('soulmate_autoplay', target.checked ? '1' : '0'); } catch (err) { /* storage unavailable */ }
-      return;
-    }
     if (target.id === 'audio-upload') {
       const file = target.files && target.files[0];
       target.value = '';
@@ -1859,6 +2002,7 @@ async function onSubmit(event) {
     $('#mic-button').addEventListener('click', toggleMic);
   }
 
+  initOutputControls();
   restoreAutoplay();
   bindEvents();
   boot();

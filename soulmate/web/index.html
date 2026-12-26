@@ -30,6 +30,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg>
           <span>语音实验</span>
         </button>
+        <button class="nav-btn" data-view="output">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l6-5v16l-6-5H3ZM16 9q3 3 0 6M19 6q6 6 0 12"/></svg>
+          <span>语音输出</span>
+        </button>
         <button class="nav-btn" data-view="modules">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
           <span>模块管理</span>
@@ -144,11 +148,7 @@
                 上传音频
                 <input id="audio-upload" type="file" accept="audio/*" hidden>
               </label>
-              <label class="switch-row">
-                <input id="autoplay-toggle" type="checkbox">
-                <span class="switch-ui"></span>
-                <span>浏览器自动播放（备用）</span>
-              </label>
+              <button class="text-btn" type="button" data-view="output">语音输出设置 →</button>
             </div>
 
             <div class="divider"><span>或直接打字</span></div>
@@ -187,6 +187,46 @@
           </div>
           <div id="studio-recent-list" class="run-list compact"></div>
         </div>
+      </section>
+
+      <section class="view" id="view-output" data-view-panel="output">
+        <form id="output-form">
+          <div class="output-strip">
+            <div><span class="eyebrow">OUTPUT ROUTE</span><strong id="output-route"></strong></div>
+            <div class="output-actions">
+              <span id="output-state" role="status"></span>
+              <button class="btn btn-ghost" type="button" id="output-reset">撤销更改</button>
+              <button class="btn btn-primary" type="submit">保存语音输出</button>
+            </div>
+          </div>
+          <div class="output-grid">
+            <section class="card">
+              <div class="card-head"><div><span class="eyebrow">VOICE</span><h2>音色与语速</h2></div><span class="tiny-badge" id="output-engine"></span></div>
+              <label class="field"><span class="field-label">默认音色</span><input name="voice" type="text" list="output-voices" autocomplete="off" placeholder="留空使用服务默认音色"></label>
+              <datalist id="output-voices"></datalist>
+              <div class="voice-picker"><div class="voice-chips" id="output-chips"></div><button id="refresh-voices" class="text-btn" type="button">刷新音色</button></div>
+              <label class="speed-control"><span>默认语速</span><input type="range" name="speed" min="0.5" max="2" step="0.01"><output id="speed-value"></output></label>
+              <div id="voice-rules"></div>
+            </section>
+            <section class="card">
+              <div class="card-head"><div><span class="eyebrow">PLAYBACK</span><h2>播放与回放</h2></div></div>
+              <label class="field"><span class="field-label">播放方式</span>
+                <select name="tts_playback"><option value="system">系统扬声器</option><option value="browser">浏览器播放</option><option value="manual">仅合成，手动回放</option></select>
+              </label>
+              <p id="playback-note" class="hint"></p>
+              <div id="playback-rules"></div>
+            </section>
+            <section class="card">
+              <div class="card-head"><div><span class="eyebrow">SYNTHESIS</span><h2>分段与合成</h2></div></div>
+              <div id="synthesis-rules"></div>
+            </section>
+            <section class="card">
+              <div class="card-head"><div><span class="eyebrow">PERFORMANCE</span><h2>虚拟形象</h2></div><button type="button" class="text-btn" data-goto-role="avatar">管理 Avatar →</button></div>
+              <div id="avatar-rules"></div>
+              <p class="hint" id="avatar-note"></p>
+            </section>
+          </div>
+        </form>
       </section>
 
       <section class="view" id="view-modules" data-view-panel="modules">

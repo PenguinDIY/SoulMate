@@ -31,6 +31,12 @@ DEFAULT_PIPELINE = {
     "max_audio_mb": 30,
     "max_text_chars": 8000,
     "tts_streaming": True,
+    "tts_timeline": True,
+    "tts_prefetch": True,
+    "tts_dynamic_speed": True,
+    "tts_dynamic_voice": True,
+    "tts_avatar": True,
+    "tts_actions": True,
     "tts_playback": "system",
     "auto_launch_modules": True,
 }
@@ -229,12 +235,17 @@ def _normalize_pipeline(raw: Any, base: dict[str, Any] | None = None) -> dict[st
         result["max_audio_mb"] = _as_int(raw["max_audio_mb"], "max_audio_mb", 1, 200)
     if "max_text_chars" in raw:
         result["max_text_chars"] = _as_int(raw["max_text_chars"], "max_text_chars", 100, 20000)
-    if "tts_streaming" in raw:
-        result["tts_streaming"] = _as_bool(raw["tts_streaming"], "tts_streaming")
+    for key in ("tts_streaming", "tts_timeline", "tts_prefetch", "tts_dynamic_speed",
+                "tts_dynamic_voice", "tts_avatar", "tts_actions"):
+        if key in raw:
+            result[key] = _as_bool(raw[key], key)
+    # Older files and clients use one flag for both the timeline and PCM.
+    if "tts_streaming" in raw and "tts_timeline" not in raw:
+        result["tts_timeline"] = result["tts_streaming"]
     if "tts_playback" in raw:
         playback = str(raw["tts_playback"] or "").strip().lower()
-        if playback not in ("system", "browser"):
-            raise ValueError("tts_playback must be 'system' or 'browser'")
+        if playback not in ("system", "browser", "manual"):
+            raise ValueError("tts_playback must be 'system', 'browser' or 'manual'")
         result["tts_playback"] = playback
     if "auto_launch_modules" in raw:
         result["auto_launch_modules"] = _as_bool(

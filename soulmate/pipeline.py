@@ -1622,6 +1622,7 @@ class PipelineManager:
         run: dict[str, Any],
         segments: list[dict[str, Any]],
         playback_mode: str,
+        prefetch: bool,
     ) -> dict[str, Any]:
         """Play in order while synthesizing at most one clip ahead of playback."""
         run_id = run["id"]
@@ -1656,13 +1657,18 @@ class PipelineManager:
             with tempfile.TemporaryDirectory(prefix=f"soulmate-{run_id}-segments-") as temp_dir:
                 segment_path = Path(temp_dir) / "segment.wav"
                 for position, part in enumerate(segments):
-                    current = first if pending is None else await pending
+                    if position == 0:
+                        current = first
+                    elif pending is not None:
+                        current = await pending
+                    else:
+                        current = await prepare(position)
                     wav, pcm_part, rate, channel_count, width = current
                     if (rate, channel_count, width) != expected_format:
                         raise _StageFailure(
                             "tts", "TTS segments returned different audio formats"
                         )
-                    if position + 1 < total:
+                    if prefetch and position + 1 < total:
                         pending = asyncio.create_task(
                             prepare(position + 1), name=f"tts-{run_id}-{position + 2}"
                         )
@@ -1808,18 +1814,27 @@ class PipelineManager:
             run["partial_reply"] = str(run.get("partial_reply") or "") + str(text)
 
         llm_adapter = adapters["llm"]
+        pipeline = self._config["pipeline"]
+        playback_mode = pipeline["tts_playback"]
+        use_avatar = pipeline["tts_avatar"] and playback_mode != "manual"
+        allow_actions = use_avatar and pipeline["tts_actions"]
         avatar_context: dict[str, Any] | None = None
         if getattr(llm_adapter, "supports_avatar_control", False):
-            try:
-                avatar_context = await self._avatar_chat_context()
-            except Exception:  # noqa: BLE001
-                logger.exception("Could not prepare Avatar capabilities for the LLM")
+            if use_avatar:
+                try:
+                    avatar_context = await self._avatar_chat_context()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Could not prepare Avatar capabilities for the LLM")
+            if pipeline["tts_timeline"]:
+                if avatar_context is None:
+                    avatar_context = {"actions": [], "voices": await self._tts_voice_choices()}
+                avatar_context["timeline"] = True
+            if avatar_context is not None:
+                if not allow_actions:
+                    avatar_context["actions"] = []
+                if not pipeline["tts_dynamic_voice"]:
+                    avatar_context["voices"] = []
         chat_kwargs: dict[str, Any] = {"on_delta": on_delta}
-        pipeline = self._config["pipeline"]
-        if getattr(llm_adapter, "supports_avatar_control", False) and pipeline.get("tts_streaming", True):
-            if avatar_context is None:
-                avatar_context = {"actions": [], "voices": await self._tts_voice_choices()}
-            avatar_context["timeline"] = True
         if avatar_context is not None:
             chat_kwargs["avatar"] = avatar_context
         try:
@@ -1831,6 +1846,9 @@ class PipelineManager:
             raw_avatar.get("segments") if isinstance(raw_avatar, dict) else None,
             avatar_context, clean=bool(pipeline.get("clean_tts_text")),
         )
+        if not pipeline["tts_dynamic_speed"]:
+            for part in timeline:
+                part.pop("speed", None)
         reply = str(_result_field(result, "content", "") or "").strip()
         if not reply and timeline:
             reply = joined_lines(timeline)
@@ -1852,12 +1870,13 @@ class PipelineManager:
             raw_speech = raw_avatar.get("speech")
             if isinstance(raw_speech, dict):
                 speech_override = str(raw_speech.get("text") or "").strip()
-                voice_override = str(raw_speech.get("voice") or "").strip()
+                if pipeline["tts_dynamic_voice"]:
+                    voice_override = str(raw_speech.get("voice") or "").strip()
                 raw_speed = raw_speech.get("speed")
-                if isinstance(raw_speed, (int, float)) and not isinstance(raw_speed, bool):
+                if pipeline["tts_dynamic_speed"] and type(raw_speed) in (int, float):
                     speed_override = max(0.5, min(2.0, float(raw_speed)))
             raw_actions = raw_avatar.get("actions")
-            if isinstance(raw_actions, list):
+            if allow_actions and isinstance(raw_actions, list):
                 for item in raw_actions:
                     if not isinstance(item, dict):
                         continue
@@ -1884,7 +1903,6 @@ class PipelineManager:
         self._start_stage(run, "tts")
         if not modules["tts"].get("enabled"):
             raise _StageFailure("tts", "TTS module is disabled")
-        playback_mode = str(pipeline.get("tts_playback") or "system").strip().lower()
         clean_speech = bool(pipeline.get("clean_tts_text"))
         speech_source = speech_override or reply
         speech_text = clean_for_speech(speech_source) if clean_speech and not timeline else speech_source
@@ -1897,7 +1915,7 @@ class PipelineManager:
 
         avatar_active = False
         avatar_adapter = adapters.get("avatar")
-        if modules.get("avatar", {}).get("enabled") and getattr(avatar_adapter, "kind", "") == "avatar":
+        if use_avatar and modules.get("avatar", {}).get("enabled") and getattr(avatar_adapter, "kind", "") == "avatar":
             try:
                 avatar_active = await self._avatar_display_ready()
             except Exception:  # noqa: BLE001
@@ -1914,7 +1932,7 @@ class PipelineManager:
         playback_error = ""
 
         segments = timeline
-        if not timeline and avatar_active and pipeline.get("tts_streaming", True):
+        if not timeline and avatar_active and pipeline["tts_timeline"]:
             # Legacy adapters have no performance plan. Do not hard-cut an Animus
             # reply when the model declined to return a valid timeline.
             if not (avatar_context and avatar_context.get("timeline")):
@@ -1929,6 +1947,7 @@ class PipelineManager:
             segmented_result = await self._segmented_speech(
                 tts_adapter, avatar_adapter if avatar_active else None,
                 run=run, segments=segments, playback_mode=playback_mode,
+                prefetch=pipeline["tts_prefetch"],
             )
             audio = segmented_result["audio"]
             played_system = segmented_result["played_system"]
@@ -2027,7 +2046,9 @@ class PipelineManager:
                 playback_error = _error_text(exc)
                 logger.warning("System audio playback failed: %s", exc)
 
-        if avatar_played_audio:
+        if playback_mode == "manual":
+            run["audio_output"] = "manual"
+        elif avatar_played_audio:
             run["audio_output"] = "avatar"
         else:
             run["audio_output"] = "system" if played_system else "browser"
