@@ -2541,3 +2541,154 @@ def test_output_disabled_prefetch_waits_for_previous_ack(tmp_path):
         run = wait_for_run(client, response.json()["run"]["id"])
         assert run["status"] == "succeeded", run
         assert events == [["一。"], ["一。", "二。"]]
+
+
+# ---------- event phrases share the speech output stage ----------
+
+
+def wait_for_announcement(client):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        items = client.get("/api/announcements").json()["events"]
+        if items:
+            assert len(items) == 1
+            return items[0]
+        time.sleep(0.02)
+    pytest.fail("announcement not delivered")
+
+
+def test_event_manual_persists_for_replay_across_shutdown(tmp_path, monkeypatch):
+    store = make_store(tmp_path, pipeline={"tts_playback": "manual"})
+    store.update({"event_phrases": [
+        {"event": "service_start", "text": "**你好**！\n今天好吗？"},
+        {"event": "service_stop", "text": "下次见。"},
+    ]})
+    llm, tts, avatar = FakeLLM(), FakeTTS(), FakeAvatar(ready=True)
+    monkeypatch.setattr(pipeline_module, "play_wav_file", lambda *a, **kw: pytest.fail("manual output played"))
+    with TestClient(make_app(store, {"llm": llm, "tts": tts, "avatar": avatar})) as client:
+        event = wait_for_announcement(client)
+        assert event["output"] == "manual"
+        assert wav_duration(client.get(event["audio_url"]).content) == pytest.approx(0.4)
+        assert client.get("/api/announcements").json()["events"] == []
+    assert not llm.messages and not avatar.commands
+    assert tts.texts == ["你好！", "今天好吗？", "下次见。"]
+    store.update({"event_phrases": []})
+    with TestClient(make_app(store)) as client:
+        runs = client.get("/api/runs").json()["runs"]
+        assert {r["event"] for r in runs} == {"service_start", "service_stop"}
+        for run in runs:
+            assert run["origin"] == "announcement" and run["audio_output"] == "manual"
+            assert client.get(run["output_audio_url"]).content.startswith(b"RIFF")
+
+
+@pytest.mark.parametrize("actions", [True, False])
+def test_event_browser_avatar_multiline_enters_once_and_leaves_last(tmp_path, monkeypatch, actions):
+    store = make_store(tmp_path, pipeline={"tts_playback": "browser", "tts_actions": actions})
+    store.update({"event_phrases": [
+        {"event": "service_start", "text": "回来啦！\n今天好吗？"},
+        {"event": "service_stop", "text": "再见！\n晚安。"},
+    ]})
+    avatar = FakeAvatar(ready=True)
+    monkeypatch.setattr(pipeline_module, "play_wav_file", lambda *a, **kw: pytest.fail("unexpected playback"))
+    with TestClient(make_app(store, {"avatar": avatar})) as client:
+        deadline = time.monotonic() + 3
+        while sum(cmd["type"] == "speak" for cmd in avatar.commands) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert client.get("/api/announcements").json()["events"] == []
+    types = [cmd["type"] for cmd in avatar.commands]
+    assert types == (["enter", "speak", "speak", "speak", "leave"] if actions else ["speak"] * 4)
+    spoken = [cmd for cmd in avatar.commands if "audio" in cmd]
+    assert [cmd["text"] for cmd in spoken] == ["回来啦！", "今天好吗？", "再见！", "晚安。"]
+    assert all(not cmd["muted"] for cmd in spoken)
+
+
+def test_event_browser_without_sync_delivers_once_without_local_audio(tmp_path, monkeypatch):
+    store = make_store(tmp_path, pipeline={"tts_playback": "browser", "tts_avatar": False,
+                                          "tts_timeline": False, "clean_tts_text": False})
+    store.update({"event_phrases": [{"event": "service_start", "text": "**你好**！\n欢迎回来"}]})
+    avatar, tts = FakeAvatar(ready=True), FakeStreamingTTS()
+    monkeypatch.setattr(pipeline_module, "play_wav_file", lambda *a, **kw: pytest.fail("unexpected playback"))
+    with TestClient(make_app(store, {"avatar": avatar, "tts": tts})) as client:
+        item = wait_for_announcement(client)
+        assert item["output"] == "browser" and item["audio_url"]
+        assert not avatar.commands and not tts.streamed
+        assert tts.texts == ["**你好**！\n欢迎回来"]
+        assert client.get("/api/announcements").json()["events"] == []
+
+
+def test_event_streams_pcm_without_avatar(tmp_path, monkeypatch):
+    store = make_store(tmp_path, pipeline={"tts_avatar": False})
+    store.update({"event_phrases": [{"event": "service_start", "text": "开机成功"}]})
+    avatar, tts = FakeAvatar(ready=True), FakeStreamingTTS()
+    player = FakeStreamPlayer(24000)
+    monkeypatch.setattr(pipeline_module, "open_stream_player", lambda *_: player)
+    monkeypatch.setattr(pipeline_module, "play_wav_file", lambda *a, **kw: pytest.fail("duplicate WAV playback"))
+    with TestClient(make_app(store, {"tts": tts, "avatar": avatar})) as client:
+        deadline = time.monotonic() + 3
+        while not player.finished and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert player.finished and tts.streamed and tts.texts == ["开机成功"]
+        assert not avatar.commands and not client.get("/api/announcements").json()["events"]
+
+
+def test_offload_prepares_all_beats_before_switch_and_never_resynthesizes(tmp_path):
+    store = make_store(tmp_path, pipeline={"tts_playback": "browser"})
+    store.update({"event_phrases": [
+        {"event": "tts_offload", "text": "好了，\n已释放显存。"},
+        {"event": "tts_load", "text": "加载完成。"},
+    ]})
+    tts, avatar = FakeOffloadTTS(), FakeAvatar(ready=True)
+    with TestClient(make_app(store, {"tts": tts, "avatar": avatar})) as client:
+        for action, count in [("offload", 2), ("load", 3)]:
+            response = client.post("/api/modules/tts/actions", json={"action": action})
+            assert response.json()["remote"]["changed"] is True
+            deadline = time.monotonic() + 3
+            while len(avatar.commands) < count and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(avatar.commands) == count
+            assert tts.loaded == (action == "load")
+            assert not client.get("/api/announcements").json()["events"]
+    assert tts.text_states == [("好了，", True), ("已释放显存。", True), ("加载完成。", True)]
+    assert all(c["type"] == "speak" and not c["muted"] for c in avatar.commands)
+
+
+def test_preview_uses_phrase_boundaries_without_triggering_output(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    tts, avatar = FakeTTS(), FakeAvatar(ready=True)
+    monkeypatch.setattr(pipeline_module, "play_wav_file", lambda *a, **kw: pytest.fail("preview played locally"))
+    with TestClient(make_app(store, {"tts": tts, "avatar": avatar})) as client:
+        response = client.post("/api/announcements/preview", json={"text": "你好！今天好吗？\n**欢迎回来**"})
+        assert response.status_code == 200
+        assert wav_duration(response.content) == pytest.approx(0.4)
+        assert tts.texts == ["你好！今天好吗？", "欢迎回来"]
+        assert not avatar.commands and not client.get("/api/announcements").json()["events"]
+
+
+def test_farewell_browser_fallback_waits_for_ack(tmp_path):
+    store = make_store(tmp_path, pipeline={"tts_playback": "browser"})
+    store.update({"event_phrases": [{"event": "service_stop", "text": "明天见！"}]})
+
+    class FailingAvatar(FakeAvatar):
+        async def command(self, payload, **kwargs):
+            self.commands.append(payload)
+            return {"ok": False, "status": "failed"}
+
+    avatar = FailingAvatar(ready=True)
+    manager = make_app(store, {"avatar": avatar}).state.manager
+
+    async def shutdown():
+        task = asyncio.create_task(manager.announce_service_stop(timeout=2.0))
+        while not task.done():
+            events = await manager.pending_announcements()
+            if events:
+                break
+            await asyncio.sleep(0.01)
+        assert not task.done()
+        assert events[0]["output"] == "browser"
+        assert manager.announcement_audio_path(events[0]["id"]).is_file()
+        assert manager.ack_announcement(events[0]["id"])
+        await asyncio.wait_for(task, timeout=0.5)
+        await manager.announce_service_stop()
+        assert [c["type"] for c in avatar.commands] == ["leave"]
+
+    asyncio.run(shutdown())

@@ -6,7 +6,7 @@
   const ROLES = ['wake', 'asr', 'llm', 'tts', 'avatar'];
   const ROLE_SHORT = { wake: 'KWS', asr: 'ASR', llm: 'Animus', tts: 'CosyVoice', avatar: 'Avatar' };
   const STAGE_LABEL = { input: '语音输入', asr: 'ASR 转写', llm: '大模型对话', tts: '语音合成' };
-  const ORIGIN_LABEL = { kws: 'KWS 唤醒', panel_audio: '面板语音', panel_text: '文本' };
+  const ORIGIN_LABEL = { announcement: '条件播报', kws: 'KWS 唤醒', panel_audio: '面板语音', panel_text: '文本' };
   const TERMINAL = ['succeeded', 'failed'];
   const STATE_LABEL = {
     ready: '在线', ok: '在线', local: '本地', loading: '加载中', disabled: '已停用',
@@ -16,7 +16,7 @@
   const VIEW_META = {
     overview: ['总览', '语音链路与运行状态'],
     studio: ['语音实验', '说一句话，或打一行字，看看声音怎样穿过语音链路。'],
-    output: ['语音输出', '管理对话的合成与播放方式。条件播报不受这里的播放设置影响。'],
+    output: ['语音输出', '统一管理对话回复和条件播报的语音合成与播放。'],
     modules: ['模块管理', '统一管理五个项目的连接、参数与远端设置。'],
     announcements: ['条件语句', '在服务启动/退出与 CosyVoice 显存搬运时，播放你为每个条件配置的语句。'],
     runs: ['运行记录', '每一次语音的来龙去脉都保存在本地。']
@@ -351,7 +351,7 @@
       loadRemote(state.selectedRole);
     }
     if (state.view === 'output' && state.loaded) renderOutput();
-    if (state.view === 'announcements') renderAnnouncements();
+    if (state.view === 'announcements' && !$('#announcement-rows').childElementCount) renderAnnouncements();
     if (state.view === 'runs') renderRuns();
     if (window.scrollY > 0) $('#main').scrollIntoView({ behavior: 'instant' });
   }
@@ -384,6 +384,7 @@
     const badges = [];
     if (run.audio_output === 'system') badges.push('<span class="tiny-badge">系统播放</span>');
     if (run.audio_output === 'avatar') badges.push('<span class="tiny-badge">Avatar 播放</span>');
+    if (run.origin === 'announcement') badges.push(`<span class="tiny-badge">${esc(eventDef(run.event)?.label || run.event)}</span>`);
     if (run.audio_output === 'manual') badges.push('<span class="tiny-badge">手动回放</span>');
     if (run.tts_streaming) badges.push('<span class="tiny-badge">流式合成</span>');
     if (run.avatar?.segments?.length) {
@@ -497,7 +498,7 @@
     const inputAudio = inputUrl ? `<div class="run-audio"><span class="message-label">输入音频</span><audio class="input-audio" controls preload="none" data-audio-url="${esc(inputUrl)}"></audio></div>` : '';
     const audio = outputAudio + inputAudio;
     const body = [];
-    if (transcript || !isTerminal(run.status)) body.push(`<div class="message-box prompt"><span class="message-label">${run.origin === 'panel_text' ? '输入' : '识别'}</span><div class="transcript-text">${transcript ? lines(transcript) : '等待转写…'}</div></div>`);
+    if (transcript || !isTerminal(run.status)) body.push(`<div class="message-box prompt"><span class="message-label">${run.origin === 'announcement' ? '播报语句' : run.origin === 'panel_text' ? '输入' : '识别'}</span><div class="transcript-text">${transcript ? lines(transcript) : '等待转写…'}</div></div>`);
     if (reply || !isTerminal(run.status)) body.push(`<div class="message-box reply"><span class="message-label">SoulMate</span><div class="reply-text${run.reply ? '' : ' partial'}">${reply ? lines(reply) : '等待回复…'}</div></div>`);
     if (run.error) body.push(`<div class="run-error">${esc(run.error)}</div>`);
     return `<article class="run-card"><div class="run-head"><div class="run-title"><span class="badge origin ${esc(run.origin)}">${esc(ORIGIN_LABEL[run.origin] || run.origin)}</span><strong>${esc((transcript || '等待输入').slice(0, 44))}</strong><span class="run-id">${esc(run.id)}</span></div><span class="run-time">${esc(formatTime(run.created_at))}</span></div><div class="run-meta"><span class="badge status-${esc(run.status)}">${esc(STATE_LABEL[run.status] || run.status)}</span>${run.model ? `<span class="tiny-badge">${esc(run.model)}</span>` : ''}${playbackBadges(run)}</div>${stageHtml(run, true)}${body.join('')}${timelineHtml(run)}${audio}</article>`;
@@ -855,7 +856,7 @@ function renderModuleTabs() {
         <button class="btn btn-ghost btn-sm" type="button" id="avatar-action-send"${disabled}>发送动作</button>
         <button class="btn btn-ghost btn-sm" type="button" id="avatar-leave-btn"${disabled}>退场</button>
       </div>
-      <div class="remote-note">“探出头 · 进入”会强制重播从侧边出现并进入的动画；“退场”会播放告别动作、走出界面。启动/退出条件语句会自动驱动这两段。</div>
+      <div class="remote-note">“探出头 · 进入”会强制重播从侧边出现并进入的动画；“退场”会播放告别动作、走出界面。开启口型同步和动作后，启动与退出播报会触发入场和退场。</div>
     </div>`;
   }
 
@@ -1107,7 +1108,7 @@ function renderModuleTabs() {
     try {
       await request('/api/shutdown', { method: 'POST' });
       toast('SoulMate 正在退出，页面连接即将断开');
-      state.loaded = false;
+      // Keep polling until the server delivers the farewell and receives its ACK.
       button.textContent = '正在退出…';
     } catch (err) {
       if (err.message !== '需要访问令牌') toast(err.message, 'error');
@@ -1216,11 +1217,14 @@ function renderStudioRecent() {
     hydrateAudio(box);
   }
 
+  function shouldAutoplay(output) {
+    return state.autoPlay && (!output || output === 'browser');
+  }
+
   async function maybeAutoplay(run) {
     if (!run || run.status !== 'succeeded' || !run.output_audio_url) return;
-    if (run.audio_output === 'system' || run.audio_output === 'avatar') return;
+    if (!shouldAutoplay(run.audio_output)) return;
     if (state.view !== 'studio') return;
-    if (!state.autoPlay || run.audio_output === 'manual') return;
     if (state.autoplayed.has(run.id)) return;
     const audio = $('#studio-run audio.output-audio');
     if (!audio) return;
@@ -1399,12 +1403,13 @@ function renderStudioRecent() {
     document.addEventListener('keydown', onAnnouncementUnlock, true);
   }
 
-  async function playAnnouncementAudio() {
+  async function playAnnouncementAudio(start = 0) {
     const audio = state.lastAnnouncementAudio;
     if (!audio) return false;
     try {
-      audio.currentTime = 0;
+      audio.currentTime = start;
       await audio.play();
+      $('#announcement-replay').textContent = '重播';
       disarmAnnouncementUnlock();
       setAnnouncementHint(false);
       return true;
@@ -1416,6 +1421,10 @@ function renderStudioRecent() {
   }
 
   async function handleAnnouncement(item) {
+    disarmAnnouncementUnlock();
+    const replay = $('#announcement-replay');
+    replay.textContent = '播放';
+    replay.disabled = true;
     showAnnouncementBar(item.text || '');
     setAnnouncementHint(false);
     if (item.audio_url) {
@@ -1425,7 +1434,8 @@ function renderStudioRecent() {
         const url = URL.createObjectURL(blob);
         state.lastAnnouncementObjectUrl = url;
         state.lastAnnouncementAudio = new Audio(url);
-        if (!(await playAnnouncementAudio())) {
+        replay.disabled = false;
+        if (shouldAutoplay(item.output) && !(await playAnnouncementAudio(item.playback_resume_seconds || 0))) {
           toast('浏览器拦截了自动播放，点击页面任意位置播放提示。');
         }
       } catch (err) {
@@ -1600,17 +1610,17 @@ async function remoteAction(role, payload, successText = '操作已完成') {
       ['tts_dynamic_speed', '允许动态语速', '按台词调整语速，关闭后统一使用默认语速。'],
     ],
     playback: [
-      ['autoplay', '面板自动播放（备用）', '仅此浏览器 · 在语音实验页自动播放未由系统或 Avatar 播放的回复。'],
-      ['tts_streaming', '优先使用 PCM 流式播放', '仅用于系统扬声器、无分段且未同步 Avatar 的 CosyVoice 回复。'],
+      ['autoplay', '面板自动播放（备用）', '仅此浏览器 · 自动播放转给面板的条件播报和语音实验回复。'],
+      ['tts_streaming', '优先使用 PCM 流式播放', '用于系统播放且不分段、不同步 Avatar 的 CosyVoice 语音。释放显存前会预合成 WAV。'],
     ],
     synthesis: [
-      ['tts_timeline', '表演时间线', '由 Animus 按语意编排，逐段合成 WAV。其他模型在 Avatar 就绪时按标点分段。'],
+      ['tts_timeline', '表演时间线', 'Animus 按语意编排，条件语句按换行分段。每段合成一份 WAV。'],
       ['tts_prefetch', '提前合成下一段', '播放当前段时准备下一段，减少段间等待。'],
       ['clean_tts_text', '清理朗读文本', '合成前移除 Markdown、HTML 等标记。'],
     ],
     avatar: [
       ['tts_avatar', '同步 Avatar 口型', '显示端就绪时，把每段台词和音频发送给虚拟形象。'],
-      ['tts_actions', '允许表情与动作', '关闭后只同步台词与口型，不执行对话动作。'],
+      ['tts_actions', '允许表情与动作', '关闭后只同步台词与口型，不执行对话动作和启动、退出表演。'],
     ],
   };
   const outputFlags = Object.values(outputRules).flat().map(([key]) => key).filter(key => key !== 'autoplay');
@@ -1713,9 +1723,9 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     $('#output-route').textContent = `${format}  →  ${destination}${sync ? '  +  Avatar' : ''}`;
     $('#playback-note').textContent = manual ? '只生成录音，不自动出声或驱动形象。在运行记录中手动播放。' :
       mode === 'system' ? '由运行 SoulMate 的设备出声。系统播放失败时可由面板接续播放。' :
-      sync ? '优先由 Avatar 显示页播放。未就绪时由面板播放合并后的录音。' : '在语音实验页播放完整录音。需要自动出声时，请打开下方开关。';
+      sync ? '优先由 Avatar 显示页播放。未就绪时由面板播放合并后的录音。' : '面板接收完整录音。需要自动出声时，请打开下方开关。';
     $('#avatar-note').textContent = manual ? '手动回放模式不驱动虚拟形象。' : !avatarEnabled ? '请先在模块管理启用 Avatar。' :
-      sync ? '需要打开 Avatar 独立显示页。未就绪时仍会正常生成语音。' : '仅输出语音，不影响启动和退出时的形象表演。';
+      sync ? '需要打开 Avatar 独立显示页。未就绪时仍会正常生成语音。' : '仅输出语音，条件播报也不会驱动 Avatar。';
   }
 
   async function saveOutput(form) {
@@ -1811,6 +1821,7 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     if (previewBtn) { previewPhrase(previewBtn); return; }
     if (event.target.closest('#announcement-replay')) { replayAnnouncement(); return; }
     if (event.target.closest('#announcement-dismiss')) {
+      disarmAnnouncementUnlock();
       const bar = $('#announcement-bar');
       if (bar) bar.hidden = true;
       return;

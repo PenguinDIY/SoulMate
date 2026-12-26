@@ -32,7 +32,7 @@ from .audio import (
 )
 from .config import SettingsStore
 from .keywords import sync_kws_keywords
-from .timeline import joined_lines, performance_segments
+from .timeline import MAX_SEGMENTS, joined_lines, performance_segments
 from .playback import open_stream_player, play_wav_file
 from .launcher import (
     LaunchError,
@@ -49,7 +49,6 @@ logger = logging.getLogger("soulmate.pipeline")
 STAGE_KEYS = ("input", "asr", "llm", "tts")
 TERMINAL_STATUSES = ("succeeded", "failed")
 _ANNOUNCEMENT_TTS_TIMEOUT = 15.0
-_ANNOUNCEMENT_RETRY_WINDOW = 120.0
 _ANNOUNCEMENT_MAX_ATTEMPTS = 10
 _ANNOUNCEMENT_RETENTION = 100
 _AVATAR_STARTUP_WAIT = 10.0
@@ -165,7 +164,7 @@ class PipelineManager:
         self._runs: dict[str, dict[str, Any]] = {}
         self._announcements: list[dict[str, Any]] = []
         self._announcement_next_id = 1
-        self._announcement_lock = asyncio.Lock()
+        self._speech_lock = asyncio.Lock()
         self._service_stop_emitted = False
         self._auto_launch_results: list[dict[str, Any]] = []
         self._avatar_startup_wait = _AVATAR_STARTUP_WAIT
@@ -287,7 +286,7 @@ class PipelineManager:
             role: create_adapter(role, config["modules"][role]) for role in ROLE_ORDER
         }
         await self._stop_watcher()
-        async with self._run_lock:
+        async with self._run_lock, self._speech_lock:
             old_adapters = self._adapters
             self._config = config
             self._adapters = new_adapters
@@ -944,90 +943,27 @@ class PipelineManager:
                 )
         return {"actions": actions, "voices": await self._tts_voice_choices()}
 
-    async def _play_avatar_announcement(self, record: dict[str, Any]) -> bool | None:
-        """Route a start/stop announcement through the avatar.
-
-        Returns True/False when the avatar path handled playback (including its
-        host-speaker playback and fallback flags), or None when the caller
-        should use the normal local announcement path.
-        """
-        event = str(record.get("event") or "")
-        if event not in ("service_start", "service_stop"):
-            return None
-        if not self._avatar_module_active():
-            return None
-        adapter = self._adapters.get("avatar")
-        audio_path = self._audio_path(str(record.get("audio_file") or ""))
-        if not audio_path.is_file():
-            return None
+    async def _enter_for_announcement(self) -> bool:
         try:
-            audio = audio_path.read_bytes()
-        except OSError:
-            return None
-        audio_b64 = base64.b64encode(audio).decode("ascii")
-        text = str(record.get("text") or "")
-        duration = wav_duration(audio) or 0.0
-        timeout = max(20.0, duration + 20.0)
-
-        if event == "service_start":
-            if not await self._wait_for_avatar_service(startup=True):
-                return None
-            if not await self._wait_for_avatar_display():
-                # The Avatar is shown only in its own browser page. With
-                # --open SoulMate starts that page alongside the panel; if it
-                # still does not connect (or was not opened), fall back to the
-                # host speaker instead of waiting for an enter acknowledgement
-                # that will never arrive.
-                return None
-            try:
-                enter = await adapter.command(
-                    {"type": "enter", "force": True},
-                    wait=True,
-                    timeout=max(1.0, self._avatar_startup_wait),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Avatar startup enter failed: %s", _error_text(exc))
-                return None
-            if not isinstance(enter, dict) or not enter.get("ok") or str(enter.get("status") or "") != "completed":
-                logger.warning("Avatar startup enter was not acknowledged: %s", _short(str(enter)))
-                return None
-            task = asyncio.create_task(
-                adapter.command(
-                    {"type": "speak", "text": text, "audio": audio_b64, "muted": True},
-                    wait=True,
-                    timeout=timeout,
-                ),
-                name="avatar-service-start-speak",
+            result = await self._adapters["avatar"].command(
+                {"type": "enter", "force": True}, wait=True,
+                timeout=max(1.0, self._avatar_startup_wait),
             )
-            played = await self._play_record_locally(record)
-            try:
-                result = await task
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Avatar startup speech failed: %s", _error_text(exc))
-            else:
-                if not isinstance(result, dict) or not result.get("ok"):
-                    logger.warning("Avatar startup speech was not acknowledged: %s", _short(str(result)))
-            return played
-
-        if not await self._avatar_display_ready():
-            return None
-        task = asyncio.create_task(
-            adapter.command(
-                {"type": "leave", "text": text, "audio": audio_b64, "muted": True},
-                wait=True,
-                timeout=timeout,
-            ),
-            name="avatar-service-stop-leave",
-        )
-        played = await self._play_record_locally(record)
-        try:
-            result = await task
+            return bool(isinstance(result, dict) and result.get("ok") and result.get("status") == "completed")
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Avatar farewell failed: %s", _error_text(exc))
-        else:
-            if not isinstance(result, dict) or not result.get("ok"):
-                logger.warning("Avatar farewell was not acknowledged: %s", _short(str(result)))
-        return played
+            logger.warning("Avatar startup enter failed: %s", _error_text(exc))
+            return False
+
+    def _phrase_lines(self, text: str) -> list[str]:
+        # Fixed phrases have no LLM. Honour explicit line breaks, never hard-wrap.
+        pipeline = self._config["pipeline"]
+        lines = text.splitlines() if pipeline["tts_timeline"] else [text]
+        if pipeline["clean_tts_text"]:
+            lines = [clean_for_speech(line) for line in lines]
+        lines = [line.strip() for line in lines if line.strip()]
+        if len(lines) > MAX_SEGMENTS:
+            lines[MAX_SEGMENTS - 1:] = ["\n".join(lines[MAX_SEGMENTS - 1:])]
+        return lines or [text]
 
     def _create_announcement(self, event: str) -> dict[str, Any] | None:
         """Queue one random configured phrase for a fixed operation event."""
@@ -1045,12 +981,9 @@ class PipelineManager:
             "text": str(chosen.get("text") or ""),
             "created_at": _now(),
             "status": "pending",
-            "attempts": 0,
-            "next_attempt_at": 0.0,
-            "expires_at": time.monotonic() + _ANNOUNCEMENT_RETRY_WINDOW,
             "audio_file": None,
             "audio_url": None,
-            "output": "local",
+            "output": None,
             "delivered": True,
             "acked": False,
             "error": None,
@@ -1070,25 +1003,23 @@ class PipelineManager:
         record = self._create_announcement(event)
         if record is None:
             return None
-        async with self._announcement_lock:
-            await self._prepare_announcement(record)
-        if not record.get("audio_file"):
-            return None
-        return record
+        async with self._speech_lock:
+            record["lines"] = self._phrase_lines(record["text"])
+            # Keep prepared audio outside the retained event list. A no-op or
+            # failed offload must neither publish the phrase nor retain its WAVs.
+            clips = [await self._synthesize_announcement_audio(line) for line in record["lines"]]
+        return {"record": record, "clips": clips}
 
-    def play_prepared_announcement(self, record: dict[str, Any] | None) -> None:
-        """Play an already synthesized announcement on the local system speaker."""
-        if record is None or not record.get("audio_file"):
-            return
+    def play_prepared_announcement(self, prepared: dict[str, Any] | None) -> None:
+        if prepared is not None:
+            self._schedule_announcement(prepared["record"], prepared["clips"])
+
+    def _schedule_announcement(self, record: dict[str, Any], clips: list[bytes] | None = None) -> None:
         task = asyncio.create_task(
-            self._play_prepared_announcement(record),
-            name=f"announce-{record['id']}",
+            self._output_announcement(record, prepared=clips), name=f"announce-{record['id']}"
         )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-
-    async def _play_prepared_announcement(self, record: dict[str, Any]) -> bool:
-        return await self._play_record_locally(record)
 
     def emit_event(self, event: str) -> dict[str, Any] | None:
         """Create a phrase record without starting playback (used by tests/tools)."""
@@ -1096,53 +1027,62 @@ class PipelineManager:
         return self._public_announcement(record) if record is not None else None
 
     def trigger_event(self, event: str) -> dict[str, Any] | None:
-        """Create a phrase record and play it on the local system speaker."""
+        """Select a fixed phrase, bypass ASR/LLM and enter the shared output stage."""
         record = self._create_announcement(event)
         if record is None:
             return None
-        task = asyncio.create_task(
-            self._play_announcement_locally(record),
-            name=f"announce-{record['id']}",
-        )
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._schedule_announcement(record)
         return self._public_announcement(record)
 
-    async def _play_announcement_locally(
-        self, record: dict[str, Any], retry_window: float = 20.0
-    ) -> bool:
-        deadline = time.monotonic() + max(0.0, retry_window)
-        while True:
-            async with self._announcement_lock:
-                await self._prepare_announcement(record)
-            if record.get("audio_file") or record.get("status") == "failed":
+    async def _output_announcement(
+        self, record: dict[str, Any], *, prepared: list[bytes] | None = None, retry_window: float = 20.0,
+    ) -> None:
+        deadline = time.monotonic() + retry_window
+        for attempt in range(_ANNOUNCEMENT_MAX_ATTEMPTS):
+            try:
+                async with self._speech_lock:
+                    if prepared is None:
+                        record["lines"] = self._phrase_lines(record["text"])
+                    await self._output_speech(record, "\n".join(record["lines"]), prepared=prepared)
                 break
-            if time.monotonic() >= deadline:
-                break
-            await asyncio.sleep(0.5)
-        if not record.get("audio_file"):
-            record["output"] = "browser"
-            record["delivered"] = False
-            return False
-        if record.get("event") in ("service_start", "service_stop"):
-            handled = await self._play_avatar_announcement(record)
-            if handled is not None:
-                return handled
-        return await self._play_record_locally(record)
+            except Exception as exc:  # noqa: BLE001 - service startup must tolerate a cold TTS
+                delay = min(2 ** (attempt + 1), 15)
+                if (prepared is not None or record.get("output_started") or record.get("audio_file")
+                        or attempt + 1 >= _ANNOUNCEMENT_MAX_ATTEMPTS or time.monotonic() + delay >= deadline):
+                    record.update(status="failed", error=_error_text(exc), delivered=False)
+                    logger.warning("Announcement %s failed: %s", record["event"], record["error"])
+                    return
+                await asyncio.sleep(delay)
 
-    async def _play_record_locally(self, record: dict[str, Any]) -> bool:
-        path = self._audio_path(str(record["audio_file"]))
-        try:
-            await asyncio.to_thread(play_wav_file, path, wait=True)
-        except Exception as exc:  # noqa: BLE001
-            record["output"] = "browser"
-            record["delivered"] = False
-            record["error"] = "本机系统播放失败，已回退到浏览器：" + _error_text(exc)
-            logger.warning("Local system announcement playback failed: %s", exc)
-            return False
-        record["status"] = "played"
-        record["error"] = None
-        return True
+        output = record["audio_output"]
+        record.update(output=output, error=record.get("playback_error") or record.get("avatar_error"))
+        if output == "manual":
+            # Announcement IDs are session-local. Keep manual audio in the normal
+            # run store so a farewell can be replayed even after the next boot.
+            try:
+                self._save_manual_announcement(record)
+            except OSError as exc:
+                logger.warning("Could not persist announcement: %s", exc)
+        record["status"] = "ready" if output in ("browser", "manual") else "played"
+        record["delivered"] = record["status"] == "played"
+
+    def _save_manual_announcement(self, record: dict[str, Any]) -> None:
+        run_id = self._new_run_id()
+        output_file = f"{run_id}.output.wav"
+        source = self._audio_path(record["audio_file"])
+        self._audio_path(output_file).write_bytes(source.read_bytes())
+        run = {
+            "id": run_id, "origin": "announcement", "event": record["event"],
+            "status": "succeeded", "created_at": record["created_at"], "finished_at": _now(),
+            "input": {"type": "text", "text": record["text"]}, "transcript": record["text"],
+            "reply_for_speech": record["reply_for_speech"], "audio_output": "manual",
+            "output_file": output_file, "output_audio_url": f"/api/runs/{run_id}/audio",
+            "stages": [_stage("input", "done", record["event"]), _stage("asr", "skipped"),
+                       _stage("llm", "skipped"), _stage("tts", "done", "WAV")],
+        }
+        self._save_run(run)
+        self._runs[run_id] = run
+        self._prune_runs()
 
     @staticmethod
     def _public_announcement(record: dict[str, Any]) -> dict[str, Any]:
@@ -1154,6 +1094,8 @@ class PipelineManager:
                 "text",
                 "created_at",
                 "audio_url",
+                "output",
+                "playback_resume_seconds",
                 "error",
             )
         }
@@ -1185,68 +1127,20 @@ class PipelineManager:
         adapter = self._adapters.get("tts")
         if adapter is None:
             raise ValueError("TTS adapter is not available")
-        pipeline = self._config["pipeline"]
-        speech = clean_for_speech(text) if pipeline.get("clean_tts_text") else text
-        if not speech:
-            speech = text
         try:
-            result = await asyncio.wait_for(
-                adapter.synth(speech), timeout=_ANNOUNCEMENT_TTS_TIMEOUT
-            )
-        except asyncio.TimeoutError as exc:
-            raise ValueError("TTS timed out while synthesizing the phrase") from exc
-        except Exception as exc:  # noqa: BLE001
-            raise ValueError(_error_text(exc)) from exc
-        audio = _result_field(result, "audio", b"")
-        if not isinstance(audio, (bytes, bytearray)) or not audio:
-            raise ValueError("TTS returned empty audio")
-        return bytes(audio)
-
-    async def _prepare_announcement(self, record: dict[str, Any]) -> None:
-        if record.get("audio_file") or record.get("status") == "failed":
-            return
-        now = time.monotonic()
-        if now < float(record.get("next_attempt_at") or 0.0):
-            return
-        try:
-            audio = await self._synthesize_announcement_audio(record["text"])
-            output_file = f"announce-{record['id']}.wav"
-            self._audio_path(output_file).write_bytes(audio)
-        except Exception as exc:  # noqa: BLE001
-            record["attempts"] = int(record.get("attempts") or 0) + 1
-            record["error"] = _error_text(exc)
-            delay = min(2 ** record["attempts"], 15)
-            record["next_attempt_at"] = now + delay
-            if (
-                record["attempts"] >= _ANNOUNCEMENT_MAX_ATTEMPTS
-                or now >= float(record.get("expires_at") or 0.0)
-            ):
-                record["status"] = "failed"
-            return
-        record["audio_file"] = output_file
-        record["audio_url"] = f"/api/announcements/{record['id']}/audio"
-        record["status"] = "ready"
-        record["error"] = None
+            return await self._synthesize_speech_audio(adapter, text, timeout=_ANNOUNCEMENT_TTS_TIMEOUT)
+        except _StageFailure as exc:
+            raise ValueError(exc.message) from exc
 
     async def pending_announcements(self) -> list[dict[str, Any]]:
-        """Return phrases ready for playback; lazily synthesize pending ones."""
-        async with self._announcement_lock:
-            now = time.monotonic()
-            results: list[dict[str, Any]] = []
-            for record in list(self._announcements):
-                if record.get("delivered"):
-                    continue
-                await self._prepare_announcement(record)
-                if record.get("audio_file"):
-                    record["delivered"] = True
-                    results.append(self._public_announcement(record))
-                elif record.get("status") == "failed" or now >= float(
-                    record.get("expires_at") or 0.0
-                ):
-                    record["delivered"] = True
-                    results.append(self._public_announcement(record))
-            self._trim_announcements()
-            return results
+        """Deliver completed clips once. Polling never starts a new TTS request."""
+        results = []
+        for record in self._announcements:
+            if not record["delivered"]:
+                record["delivered"] = True
+                results.append(self._public_announcement(record))
+        self._trim_announcements()
+        return results
 
     def ack_announcement(self, announcement_id: int) -> bool:
         for record in self._announcements:
@@ -1274,15 +1168,15 @@ class PipelineManager:
         return False
 
     async def announce_service_stop(self, timeout: float = 6.0) -> None:
-        """Emit the stop phrase and play it locally before connections close."""
+        """Finish the selected output route before closing client connections."""
         if self._service_stop_emitted:
             return
         self._service_stop_emitted = True
         record = self._create_announcement("service_stop")
         if record is None:
             return
-        played = await self._play_announcement_locally(record, retry_window=5.0)
-        if not played and record.get("output") == "browser":
+        await self._output_announcement(record, retry_window=5.0)
+        if record.get("output") == "browser":
             await self.wait_for_announcement_acks([int(record["id"])], timeout=timeout)
 
     def announcement_audio_path(self, announcement_id: int) -> Path | None:
@@ -1301,7 +1195,21 @@ class PipelineManager:
             raise ValueError("Phrase text is empty")
         if len(value) > 500:
             raise ValueError("Phrase text must be <= 500 characters")
-        return await self._synthesize_announcement_audio(value)
+        async with self._speech_lock:
+            lines = self._phrase_lines(value)
+            if len(lines) == 1:
+                return await self._synthesize_announcement_audio(lines[0])
+            # Preview mirrors the event's phrasing but only the requesting page plays it.
+            clips = [await self._synthesize_announcement_audio(line) for line in lines]
+            try:
+                result = await self._segmented_speech(
+                    self._adapters["tts"], None, run={"id": "preview"},
+                    segments=[{"text": line, "actions": []} for line in lines],
+                    prepared=clips, playback_mode="manual", prefetch=False,
+                )
+            except _StageFailure as exc:
+                raise ValueError(exc.message) from exc
+            return result["audio"]
 
     @staticmethod
     def _new_run_id() -> str:
@@ -1562,7 +1470,7 @@ class PipelineManager:
                             pending = b""
                         else:
                             pending = pending[usable:]
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             if player is not None:
                 try:
                     player.abort()
@@ -1603,10 +1511,13 @@ class PipelineManager:
         *,
         voice: str | None = None,
         speed: float | None = None,
+        timeout: float | None = None,
     ) -> bytes:
         synth_kwargs = _call_kwargs(adapter.synth, voice=voice, speed=speed)
         try:
-            result = await adapter.synth(speech_text, **synth_kwargs)
+            result = await asyncio.wait_for(adapter.synth(speech_text, **synth_kwargs), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise _StageFailure("tts", "TTS synthesis timed out") from exc
         except Exception as exc:  # noqa: BLE001
             raise _StageFailure("tts", _error_text(exc)) from exc
         audio = _result_field(result, "audio", b"")
@@ -1623,6 +1534,9 @@ class PipelineManager:
         segments: list[dict[str, Any]],
         playback_mode: str,
         prefetch: bool,
+        prepared: list[bytes] | None = None,
+        enter: bool = False,
+        farewell: bool = False,
     ) -> dict[str, Any]:
         """Play in order while synthesizing at most one clip ahead of playback."""
         run_id = run["id"]
@@ -1631,10 +1545,13 @@ class PipelineManager:
 
         async def prepare(position: int) -> tuple[bytes, bytes, int, int, int]:
             part = segments[position]
+            if prepared is not None:
+                return _prepare_tts_wav(prepared[position])
             for attempt in range(2):
                 try:
                     audio = await self._synthesize_speech_audio(
-                        tts_adapter, part["text"], voice=part.get("voice"), speed=part.get("speed")
+                        tts_adapter, part["text"], voice=part.get("voice"), speed=part.get("speed"),
+                        timeout=_ANNOUNCEMENT_TTS_TIMEOUT if run.get("event") else None,
                     )
                     return _prepare_tts_wav(audio)
                 except _StageFailure as exc:
@@ -1645,6 +1562,8 @@ class PipelineManager:
                     logger.warning("Retrying TTS segment %s: %s", position + 1, exc.message)
 
         first = await prepare(0)
+        if enter and avatar_adapter is not None and not await self._enter_for_announcement():
+            avatar_adapter = None
         sample_rate, channels, sample_width = first[2:]
         expected_format = first[2:]
         pending = None
@@ -1685,7 +1604,7 @@ class PipelineManager:
                     speak_task: asyncio.Task[Any] | None = None
                     if avatar_ok and avatar_adapter is not None:
                         payload: dict[str, Any] = {
-                            "type": "speak",
+                            "type": "leave" if farewell and position == total - 1 else "speak",
                             "text": part["text"],
                             "audio": base64.b64encode(wav).decode("ascii"),
                             "muted": playback_mode != "browser",
@@ -1739,6 +1658,8 @@ class PipelineManager:
                             await asyncio.gather(speak_task, return_exceptions=True)
                         raise
 
+                    if run.get("event"):
+                        run["output_started"] = True
                     if played_system or (playback_mode == "browser" and avatar_ok):
                         played_frames = len(pcm) // (channels * sample_width)
         finally:
@@ -1901,11 +1822,39 @@ class PipelineManager:
         self._finish_stage(run, "llm", run["model"] or "LLM")
 
         self._start_stage(run, "tts")
+        async with self._speech_lock:
+            detail = await self._output_speech(
+                run, reply, timeline=timeline, actions=actions, speech_override=speech_override,
+                voice_override=voice_override, speed_override=speed_override,
+                legacy_split=not (avatar_context and avatar_context.get("timeline")),
+            )
+        self._finish_stage(run, "tts", detail)
+        run["status"] = "succeeded"
+        run["error"] = None
+        run["finished_at"] = _now()
+        self._save_run(run)
+
+    async def _output_speech(
+        self, run: dict[str, Any], reply: str, *,
+        timeline: list[dict[str, Any]] | None = None,
+        actions: list[dict[str, str]] | None = None,
+        speech_override: str = "", voice_override: str = "", speed_override: float | None = None,
+        legacy_split: bool = False, prepared: list[bytes] | None = None,
+    ) -> str:
+        """Shared output stage for chat replies and already-selected event phrases."""
+        modules = self._config["modules"]
+        adapters = self._adapters
+        pipeline = self._config["pipeline"]
+        playback_mode = pipeline["tts_playback"]
+        event = run.get("event")
+        use_avatar = pipeline["tts_avatar"] and playback_mode != "manual"
+        actions = actions or []
+        timeline = timeline or []
         if not modules["tts"].get("enabled"):
             raise _StageFailure("tts", "TTS module is disabled")
         clean_speech = bool(pipeline.get("clean_tts_text"))
         speech_source = speech_override or reply
-        speech_text = clean_for_speech(speech_source) if clean_speech and not timeline else speech_source
+        speech_text = clean_for_speech(speech_source) if clean_speech and not (timeline or event) else speech_source
         if not speech_text:
             speech_text = clean_for_speech(reply) if clean_speech else reply
         if not speech_text:
@@ -1913,14 +1862,15 @@ class PipelineManager:
         run["reply_for_speech"] = speech_text
         tts_adapter = adapters["tts"]
 
-        avatar_active = False
         avatar_adapter = adapters.get("avatar")
-        if use_avatar and modules.get("avatar", {}).get("enabled") and getattr(avatar_adapter, "kind", "") == "avatar":
-            try:
+        avatar_active = False
+        if use_avatar and self._avatar_module_active():
+            if event == "service_start":
+                avatar_active = await self._wait_for_avatar_service(startup=True) and await self._wait_for_avatar_display()
+            else:
                 avatar_active = await self._avatar_display_ready()
-            except Exception:  # noqa: BLE001
-                logger.exception("Could not check the Avatar display")
-                avatar_active = False
+        animate = bool(event and pipeline["tts_actions"])
+        farewell = animate and event == "service_stop"
         if avatar_active:
             run["avatar_active"] = True
 
@@ -1932,22 +1882,24 @@ class PipelineManager:
         playback_error = ""
 
         segments = timeline
-        if not timeline and avatar_active and pipeline["tts_timeline"]:
-            # Legacy adapters have no performance plan. Do not hard-cut an Animus
-            # reply when the model declined to return a valid timeline.
-            if not (avatar_context and avatar_context.get("timeline")):
-                lines = split_speech_segments(speech_text)
-                if len(lines) > 1:
-                    segments = [
-                        {"text": line, "voice": voice_override or None, "speed": speed_override,
-                         "actions": actions if i == 0 else []}
-                        for i, line in enumerate(lines)
-                    ]
+        if event:
+            lines = run["lines"]
+            if len(lines) > 1:
+                segments = [{"text": line, "actions": []} for line in lines]
+        elif not timeline and avatar_active and pipeline["tts_timeline"] and legacy_split:
+            lines = split_speech_segments(speech_text)
+            if len(lines) > 1:
+                segments = [
+                    {"text": line, "voice": voice_override or None, "speed": speed_override,
+                     "actions": actions if i == 0 else []}
+                    for i, line in enumerate(lines)
+                ]
         if segments:
             segmented_result = await self._segmented_speech(
                 tts_adapter, avatar_adapter if avatar_active else None,
                 run=run, segments=segments, playback_mode=playback_mode,
-                prefetch=pipeline["tts_prefetch"],
+                prefetch=pipeline["tts_prefetch"], prepared=prepared,
+                enter=animate and event == "service_start", farewell=farewell,
             )
             audio = segmented_result["audio"]
             played_system = segmented_result["played_system"]
@@ -1955,6 +1907,7 @@ class PipelineManager:
 
         if (
             segmented_result is None
+            and prepared is None
             and playback_mode == "system"
             and bool(pipeline.get("tts_streaming", True))
             and callable(stream_method)
@@ -1969,6 +1922,8 @@ class PipelineManager:
                 )
                 audio = wav_from_pcm(pcm, sample_rate)
                 stream_used = True
+                if event:
+                    run["output_started"] = True
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Streaming TTS failed, falling back to full synthesis: %s", exc
@@ -1978,20 +1933,24 @@ class PipelineManager:
                 played_system = False
                 playback_error = ""
         if not audio:
-            audio = await self._synthesize_speech_audio(
-                tts_adapter,
-                speech_text,
-                voice=voice_override or None,
-                speed=speed_override,
+            audio = prepared[0] if prepared is not None else await self._synthesize_speech_audio(
+                tts_adapter, speech_text, voice=voice_override or None, speed=speed_override,
+                timeout=_ANNOUNCEMENT_TTS_TIMEOUT if event else None,
             )
-        output_file = f"{run['id']}.output.wav"
+        output_file = f"announce-{run['id']}.wav" if event else f"{run['id']}.output.wav"
         output_path = self._audio_path(output_file)
         try:
             output_path.write_bytes(bytes(audio))
         except OSError as exc:
             raise _StageFailure("tts", _error_text(exc)) from exc
-        run["output_file"] = output_file
-        run["output_audio_url"] = f"/api/runs/{run['id']}/audio"
+        if event:
+            run["audio_file"] = output_file
+            run["audio_url"] = f"/api/announcements/{run['id']}/audio"
+        else:
+            run["output_file"] = output_file
+            run["output_audio_url"] = f"/api/runs/{run['id']}/audio"
+        if segmented_result is None and avatar_active and animate and event == "service_start":
+            avatar_active = await self._enter_for_announcement()
         avatar_played_audio = False
         if segmented_result is not None:
             if segmented_result.get("avatar_error"):
@@ -2000,7 +1959,7 @@ class PipelineManager:
                 avatar_played_audio = True
         elif avatar_active:
             payload: dict[str, Any] = {
-                "type": "speak",
+                "type": "leave" if farewell else "speak",
                 "text": speech_text,
                 "audio": base64.b64encode(bytes(audio)).decode("ascii"),
                 "muted": playback_mode != "browser",
@@ -2064,10 +2023,4 @@ class PipelineManager:
             detail = "Performance timeline" if timeline else "Segmented WAV"
         else:
             detail = "PCM stream" if stream_used else "WAV"
-        self._finish_stage(run, "tts", detail)
-        run["status"] = "succeeded"
-        run["error"] = None
-        run["finished_at"] = _now()
-        self._save_run(run)
-
-
+        return detail
