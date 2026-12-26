@@ -99,6 +99,7 @@ class AnimusAdapter(BaseAdapter):
         *,
         on_delta: Callable[[str], None] | None = None,
         avatar: dict[str, Any] | None = None,
+        on_done: Callable[[LLMResult], None] | None = None,
     ) -> LLMResult:
         session_id = ""
         if str(self.options.get("session_mode") or "latest") == "latest":
@@ -113,6 +114,42 @@ class AnimusAdapter(BaseAdapter):
         meta: dict[str, Any] = {}
         done: dict[str, Any] = {}
         avatar_events: list[dict[str, Any]] = []
+        snapshot: LLMResult | None = None
+
+        def result() -> LLMResult:
+            final_content = str(done.get("content") or content)
+            usage = done.get("usage") if isinstance(done.get("usage"), dict) else {}
+            avatar_plan: dict[str, Any] = {}
+            if isinstance(done.get("avatar"), dict):
+                avatar_plan = dict(done["avatar"])
+            elif "avatar" not in done and avatar_events:
+                speech: dict[str, Any] = {}
+                actions: list[Any] = []
+                segments: list[Any] = []
+                for event in avatar_events:
+                    if isinstance(event.get("segments"), list):
+                        segments.extend(event["segments"])
+                    if isinstance(event.get("speech"), dict):
+                        speech.update(event["speech"])
+                    if isinstance(event.get("actions"), list):
+                        actions.extend(event["actions"])
+                if segments:
+                    avatar_plan["segments"] = segments
+                if speech:
+                    avatar_plan["speech"] = speech
+                if actions:
+                    avatar_plan["actions"] = actions
+            return LLMResult(
+                content=final_content,
+                model=str(done.get("model") or meta.get("model") or ""),
+                provider=str(meta.get("providerName") or meta.get("providerId") or ""),
+                session_id=str(meta.get("sessionId") or session_id or ""),
+                reasoning=reasoning,
+                usage=usage or {},
+                meta=meta,
+                avatar=avatar_plan,
+            )
+
         try:
             async with self.client().stream(
                 "POST",
@@ -131,6 +168,8 @@ class AnimusAdapter(BaseAdapter):
                         continue
                     if not isinstance(parsed, dict):
                         continue
+                    if snapshot is not None and event not in ("state", "memory"):
+                        continue
                     if event == "meta":
                         meta.update(parsed)
                     elif event == "delta":
@@ -141,6 +180,9 @@ class AnimusAdapter(BaseAdapter):
                         reasoning += str(parsed.get("text") or "")
                     elif event == "done":
                         done = parsed
+                        snapshot = result()
+                        if on_done is not None:
+                            on_done(snapshot)
                     elif event == "avatar":
                         avatar_events.append(parsed)
                     elif event == "error":
@@ -151,38 +193,7 @@ class AnimusAdapter(BaseAdapter):
             raise
         except httpx.HTTPError as exc:
             raise AdapterError(f"Animus chat request failed: {type(exc).__name__}: {_short(str(exc))}") from exc
-        final_content = content or str(done.get("content") or "")
-        usage = done.get("usage") if isinstance(done.get("usage"), dict) else {}
-        avatar_plan: dict[str, Any] = {}
-        if isinstance(done.get("avatar"), dict):
-            avatar_plan = dict(done["avatar"])
-        elif avatar_events:
-            speech: dict[str, Any] = {}
-            actions: list[Any] = []
-            segments: list[Any] = []
-            for event in avatar_events:
-                if isinstance(event.get("segments"), list):
-                    segments.extend(event["segments"])
-                if isinstance(event.get("speech"), dict):
-                    speech.update(event["speech"])
-                if isinstance(event.get("actions"), list):
-                    actions.extend(event["actions"])
-            if segments:
-                avatar_plan["segments"] = segments
-            if speech:
-                avatar_plan["speech"] = speech
-            if actions:
-                avatar_plan["actions"] = actions
-        return LLMResult(
-            content=final_content,
-            model=str(done.get("model") or meta.get("model") or ""),
-            provider=str(meta.get("providerName") or meta.get("providerId") or ""),
-            session_id=str(meta.get("sessionId") or session_id or ""),
-            reasoning=reasoning,
-            usage=usage or {},
-            meta=meta,
-            avatar=avatar_plan,
-        )
+        return snapshot or result()
 
     async def remote_state(self) -> dict[str, Any]:
         health = await self.health()

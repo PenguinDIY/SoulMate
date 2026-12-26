@@ -14,10 +14,10 @@ import tempfile
 import threading
 import time
 import webbrowser
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from .adapters import ROLE_ORDER, create_adapter
@@ -33,6 +33,7 @@ from .audio import (
 )
 from .config import SettingsStore, avatar_display_url
 from .keywords import sync_kws_keywords
+from .live import LiveLines
 from .timeline import MAX_SEGMENTS, joined_lines, performance_segments
 from .playback import open_stream_player, play_wav_file
 from .launcher import (
@@ -71,6 +72,38 @@ def _call_kwargs(method: Any, **candidates: Any) -> dict[str, Any]:
         for key, value in candidates.items()
         if value is not None and (accepts_kwargs or key in parameters)
     }
+
+
+@asynccontextmanager
+async def _chat_result(adapter: BaseAdapter, transcript: str, kwargs: dict[str, Any],
+                       speaker: asyncio.Task | None = None):
+    """Let speech overlap Animus's optional post-done memory summary."""
+    done = asyncio.get_running_loop().create_future()
+
+    def publish(value: Any) -> None:
+        if not done.done():
+            done.set_result(value)
+
+    kwargs.update(_call_kwargs(adapter.chat, on_done=publish))
+    reader = asyncio.create_task(adapter.chat(transcript, **kwargs))
+    try:
+        waiting = (reader, done, speaker) if speaker else (reader, done)
+        await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        if speaker is not None and speaker.done():
+            # The live consumer waits for the final sentence, so an early
+            # exit means synthesis failed. Do not wait for an idle SSE stream.
+            speaker.result()
+        try:
+            result = done.result() if done.done() else reader.result()
+        except Exception as exc:
+            raise _StageFailure('llm', _error_text(exc)) from exc
+        yield result
+        if done.done() and not reader.done():
+            await asyncio.wait((reader,), timeout=2.0)
+    finally:
+        if not reader.done():
+            reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
 
 
 def _now() -> str:
@@ -166,6 +199,7 @@ class PipelineManager:
         self._announcements: list[dict[str, Any]] = []
         self._announcement_next_id = 1
         self._speech_lock = asyncio.Lock()
+        self._pcm_buffer_ms = 120
         self._service_stop_emitted = False
         self._auto_launch_results: list[dict[str, Any]] = []
         self._avatar_startup_wait = _AVATAR_STARTUP_WAIT
@@ -1459,6 +1493,9 @@ class PipelineManager:
                 stage["finished_at"] = _now()
         else:
             self._mark_active_stage_failed(run, message)
+        for active in run.get('stages', []):
+            if active['status'] == 'running':
+                active.update(status='failed', error=message, finished_at=_now())
         run["status"] = "failed"
         run["error"] = message
         run["finished_at"] = _now()
@@ -1477,14 +1514,7 @@ class PipelineManager:
             self._fail_run(run, exc.stage, exc.message)
         except asyncio.CancelledError:
             if run.get("status") not in TERMINAL_STATUSES:
-                message = "The run was cancelled."
-                self._mark_active_stage_failed(run, message)
-                run["status"] = "failed"
-                run["error"] = message
-                run["finished_at"] = _now()
-                if not run.get("started_at"):
-                    run["started_at"] = run["finished_at"]
-                self._save_run(run)
+                self._fail_run(run, None, "The run was cancelled.")
             raise
         except Exception as exc:  # noqa: BLE001
             logger.exception("Run %s failed unexpectedly", run_id)
@@ -1499,6 +1529,8 @@ class PipelineManager:
         *,
         voice: str | None = None,
         speed: float | None = None,
+        run: dict[str, Any] | None = None,
+        on_synthesized: Callable[[], None] | None = None,
     ) -> tuple[bytes, int, bool, str]:
         """Consume a streaming TTS response and play PCM on the system speaker.
 
@@ -1508,10 +1540,37 @@ class PipelineManager:
         """
         pcm = bytearray()
         sample_rate = 0
-        pending = b""
         player = None
         playback_error = ""
         block = 2  # PCM_S16LE mono
+        submitted = 0
+        started = time.perf_counter()
+        first_arrival = None
+        deficit = 0.0
+
+        def flush(final: bool = False) -> None:
+            nonlocal submitted, player, playback_error
+            usable = len(pcm) - len(pcm) % block
+            if player is None or usable <= submitted:
+                return
+            if not submitted and not final and usable * 1000 < sample_rate * block * self._pcm_buffer_ms:
+                return
+            try:
+                player.write(bytes(pcm[submitted:usable]))
+            except Exception as exc:
+                if submitted:
+                    raise
+                playback_error = _error_text(exc)
+                player.abort()
+                player = None
+                return
+            if not submitted and run is not None:
+                if run.get("event"):
+                    run["output_started"] = True
+                run['tts_first_write_ms'] = round((time.perf_counter() - started) * 1000)
+                run['tts_buffer_ms'] = self._pcm_buffer_ms
+            submitted = usable
+
         stream = adapter.synth_stream(
             speech_text,
             **_call_kwargs(adapter.synth_stream, voice=voice, speed=speed),
@@ -1531,38 +1590,39 @@ class PipelineManager:
                         chunk_rate = 0
                 if not audio:
                     continue
-                pcm.extend(audio)
-                if not sample_rate:
+                now = time.perf_counter()
+                if first_arrival is None:
+                    first_arrival = now
                     sample_rate = chunk_rate or 24000
-                if player is None and not playback_error:
+                    if sample_rate <= 0:
+                        raise ValueError('Invalid PCM sample rate')
+                    if run is not None:
+                        run['tts_first_pcm_ms'] = round((now - started) * 1000)
                     try:
                         player = open_stream_player(sample_rate)
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         playback_error = _error_text(exc)
-                        logger.warning("System streaming playback unavailable: %s", exc)
-                if player is not None:
-                    pending += audio
-                    usable = len(pending) - len(pending) % block
-                    if usable:
-                        try:
-                            player.write(pending[:usable])
-                        except Exception as exc:  # noqa: BLE001
-                            playback_error = _error_text(exc)
-                            logger.warning("System streaming playback failed: %s", exc)
-                            try:
-                                player.abort()
-                            except Exception:  # noqa: BLE001
-                                pass
-                            player = None
-                            pending = b""
-                        else:
-                            pending = pending[usable:]
-        except (Exception, asyncio.CancelledError):
+                elif chunk_rate and chunk_rate != sample_rate:
+                    raise ValueError('PCM sample rate changed during synthesis')
+                # Extra lead time that would have prevented starvation on this clip.
+                deficit = max(deficit, now - first_arrival - len(pcm) / (sample_rate * block))
+                pcm.extend(audio)
+                flush()
+            if not pcm or len(pcm) % block:
+                raise ValueError('Empty or truncated PCM stream')
+            flush(final=True)
+            target = min(600, 100 + round(1000 * deficit))
+            self._pcm_buffer_ms = max(target, round(self._pcm_buffer_ms * .8))
+            if on_synthesized is not None:
+                on_synthesized()
+        except (Exception, asyncio.CancelledError) as exc:
             if player is not None:
                 try:
                     player.abort()
                 except Exception:  # noqa: BLE001
                     pass
+            if submitted and not isinstance(exc, asyncio.CancelledError):
+                raise _StageFailure('tts', 'PCM interrupted after playback began: ' + _error_text(exc)) from exc
             raise
         finally:
             if callable(close_stream):
@@ -1570,15 +1630,15 @@ class PipelineManager:
                     await close_stream()
                 except Exception:  # noqa: BLE001
                     pass
-        if not pcm:
-            raise ValueError("TTS stream produced no audio")
-        usable = len(pcm) - len(pcm) % block
-        data = bytes(pcm[:usable])
+        data = bytes(pcm)
         played = False
         if player is not None:
             duration = len(data) / float(max(1, sample_rate * block))
             try:
                 played = await asyncio.to_thread(player.finish, max(5.0, duration + 10.0))
+            except asyncio.CancelledError:
+                player.abort()
+                raise
             except Exception as exc:  # noqa: BLE001
                 playback_error = _error_text(exc)
                 played = False
@@ -1589,6 +1649,8 @@ class PipelineManager:
                     pass
                 if not playback_error:
                     playback_error = "系统播放器未能正常结束"
+                if submitted:
+                    raise _StageFailure('tts', playback_error)
         return data, sample_rate, played, playback_error
 
     async def _synthesize_speech_audio(
@@ -1612,6 +1674,13 @@ class PipelineManager:
             raise _StageFailure("tts", "TTS returned empty audio")
         return bytes(audio)
 
+    def _can_stream(self, adapter: BaseAdapter, speed: float | None) -> bool:
+        options = self._config['modules']['tts'].get('options') or {}
+        effective = speed if speed is not None else options.get('speed', 1.0)
+        # CosyVoice3 applies non-unit speed only to the final full mel.
+        return (self._config['pipeline']['tts_streaming'] and callable(getattr(adapter, 'synth_stream', None))
+                and (getattr(adapter, 'kind', '') != 'cosyvoice' or effective == 1.0))
+
     async def _segmented_speech(
         self,
         tts_adapter: BaseAdapter,
@@ -1624,10 +1693,10 @@ class PipelineManager:
         prepared: list[bytes] | None = None,
         enter: bool = False,
         farewell: bool = False,
+        live: LiveLines | None = None,
     ) -> dict[str, Any]:
         """Play in order while synthesizing at most one clip ahead of playback."""
         run_id = run["id"]
-        total = len(segments)
         pcm = bytearray()
 
         async def prepare(position: int) -> tuple[bytes, bytes, int, int, int]:
@@ -1643,46 +1712,84 @@ class PipelineManager:
                     return _prepare_tts_wav(audio)
                 except _StageFailure as exc:
                     if attempt:
-                        raise _StageFailure("tts", f"Segment {position + 1}/{total}: {exc.message}") from exc
+                        raise _StageFailure("tts", f"Segment {position + 1}/{len(segments)}: {exc.message}") from exc
                     # Retry only this clip. Restarting the entire reply repeats earlier dialogue.
                     run.setdefault("tts_segment_retries", []).append(position + 1)
                     logger.warning("Retrying TTS segment %s: %s", position + 1, exc.message)
 
-        first = await prepare(0)
-        if enter and avatar_adapter is not None and not await self._enter_for_announcement():
-            avatar_adapter = None
-        sample_rate, channels, sample_width = first[2:]
-        expected_format = first[2:]
+        async def next_clip(index: int):
+            if live is not None and not await live.available(index):
+                return None
+            if index >= len(segments):
+                return None
+            return await prepare(index)
+
         pending = None
-        played_system = playback_mode == "system"
-        playback_error = ""
+
+        def prefetch_next(index: int) -> None:
+            nonlocal pending
+            if prefetch and (live is not None or index < len(segments)):
+                pending = asyncio.create_task(next_clip(index), name=f'tts-{run_id}-{index + 1}')
+
+        played_system = playback_mode == 'system'
+        playback_error = ''
+        streamed_first = False
         avatar_ok = avatar_adapter is not None
         avatar_error = ""
         played_frames = 0
         try:
+            part = segments[0]
+            first = None
+            if (played_system and avatar_adapter is None and not run.get('event') and prepared is None
+                    and self._can_stream(tts_adapter, part.get('speed'))):
+                try:
+                    data, rate, played_system, playback_error = await self._stream_tts(
+                        tts_adapter, part['text'], voice=part.get('voice'), speed=part.get('speed'),
+                        run=run, on_synthesized=lambda: prefetch_next(1))
+                except _StageFailure:
+                    raise
+                except Exception as exc:
+                    logger.warning('First PCM unavailable, preparing WAV: %s', exc)
+                else:
+                    first = (wav_from_pcm(data, rate), data, rate, 1, 2)
+                    streamed_first = True
+                    run['tts_streaming'] = True
+            if first is None:
+                first = await prepare(0)
+            if enter and avatar_adapter is not None and not await self._enter_for_announcement():
+                avatar_adapter = None
+                avatar_ok = False
+            sample_rate, channels, sample_width = first[2:]
+            expected_format = first[2:]
             with tempfile.TemporaryDirectory(prefix=f"soulmate-{run_id}-segments-") as temp_dir:
-                segment_path = Path(temp_dir) / "segment.wav"
-                for position, part in enumerate(segments):
+                segment_path = Path(temp_dir) / 'segment.wav'
+                for position in range(MAX_SEGMENTS):
                     if position == 0:
                         current = first
                     elif pending is not None:
                         current = await pending
+                        pending = None
                     else:
-                        current = await prepare(position)
+                        current = await next_clip(position)
+                    if current is None:
+                        break
+                    part = segments[position]
                     wav, pcm_part, rate, channel_count, width = current
                     if (rate, channel_count, width) != expected_format:
                         raise _StageFailure(
                             "tts", "TTS segments returned different audio formats"
                         )
-                    if prefetch and position + 1 < total:
-                        pending = asyncio.create_task(
-                            prepare(position + 1), name=f"tts-{run_id}-{position + 2}"
-                        )
+                    if not (position == 0 and streamed_first):
+                        prefetch_next(position + 1)
                     if run.get("avatar", {}).get("segments"):
                         start = len(pcm) // (channels * sample_width)
                         part["start_ms"] = round(start * 1000 / sample_rate)
                         part["duration_ms"] = round(len(pcm_part) * 1000 / (sample_rate * channels * sample_width))
                     pcm.extend(pcm_part)
+                    if position == 0 and streamed_first:
+                        if played_system:
+                            played_frames = len(pcm) // (channels * sample_width)
+                        continue
                     try:
                         segment_path.write_bytes(wav)
                     except OSError as exc:
@@ -1691,7 +1798,7 @@ class PipelineManager:
                     speak_task: asyncio.Task[Any] | None = None
                     if avatar_ok and avatar_adapter is not None:
                         payload: dict[str, Any] = {
-                            "type": "leave" if farewell and position == total - 1 else "speak",
+                            "type": "leave" if farewell and position == len(segments) - 1 else "speak",
                             "text": part["text"],
                             "audio": base64.b64encode(wav).decode("ascii"),
                             "muted": playback_mode != "browser",
@@ -1818,16 +1925,35 @@ class PipelineManager:
         if not modules["llm"].get("enabled"):
             raise _StageFailure("llm", "LLM module is disabled")
 
-        def on_delta(text: str) -> None:
-            run["partial_reply"] = str(run.get("partial_reply") or "") + str(text)
-
         llm_adapter = adapters["llm"]
         pipeline = self._config["pipeline"]
         playback_mode = pipeline["tts_playback"]
         use_avatar = pipeline["tts_avatar"] and playback_mode != "manual"
         allow_actions = use_avatar and pipeline["tts_actions"]
         avatar_context: dict[str, Any] | None = None
-        if getattr(llm_adapter, "supports_avatar_control", False):
+        # Plain Animus deltas are append-only. A performance plan can instead
+        # replace text/voice/cues at done, so it must never use this early path.
+        live = LiveLines(bool(pipeline['clean_tts_text'])) if (
+            pipeline['tts_live'] and playback_mode == 'system' and modules['tts'].get('enabled')
+            and getattr(llm_adapter, 'kind', '') == 'animus') else None
+
+        def on_delta(text: str) -> None:
+            run['partial_reply'] = str(run.get('partial_reply') or '') + str(text)
+            if live is not None:
+                live.update(run['partial_reply'])
+
+        async def play_live(lines: LiveLines) -> str:
+            if not await lines.available(0):
+                raise _StageFailure('tts', 'No speakable text in live reply')
+            async with self._speech_lock:
+                self._start_stage(run, 'tts')
+                run['tts_live'] = True
+                run['avatar'] = {'segments': lines.parts, 'actions': []}
+                await self._output_speech(run, '', timeline=lines.parts, live=lines)
+                run['reply_for_speech'] = joined_lines(lines.parts)
+                return 'Live sentences'
+
+        if live is None and getattr(llm_adapter, "supports_avatar_control", False):
             if use_avatar:
                 try:
                     avatar_context = await self._avatar_chat_context()
@@ -1845,11 +1971,19 @@ class PipelineManager:
         chat_kwargs: dict[str, Any] = {"on_delta": on_delta}
         if avatar_context is not None:
             chat_kwargs["avatar"] = avatar_context
+        speaker = asyncio.create_task(play_live(live)) if live is not None else None
         try:
-            result = await llm_adapter.chat(transcript, **chat_kwargs)
-        except Exception as exc:  # noqa: BLE001
-            raise _StageFailure("llm", _error_text(exc)) from exc
-        raw_avatar = _result_field(result, "avatar", {}) or {}
+            async with _chat_result(llm_adapter, transcript, chat_kwargs, speaker) as result:
+                await self._deliver_reply(run, result, avatar_context, allow_actions, live, speaker)
+        finally:
+            if speaker is not None:
+                speaker.cancel()
+                await asyncio.gather(speaker, return_exceptions=True)
+
+    async def _deliver_reply(self, run: dict[str, Any], result: Any, avatar_context: dict[str, Any] | None,
+                             allow_actions: bool, live: LiveLines | None, speaker: asyncio.Task | None) -> None:
+        pipeline = self._config['pipeline']
+        raw_avatar = {} if live is not None else (_result_field(result, "avatar", {}) or {})
         timeline = performance_segments(
             raw_avatar.get("segments") if isinstance(raw_avatar, dict) else None,
             avatar_context, clean=bool(pipeline.get("clean_tts_text")),
@@ -1908,13 +2042,20 @@ class PipelineManager:
             run["avatar"] = avatar_record
         self._finish_stage(run, "llm", run["model"] or "LLM")
 
-        self._start_stage(run, "tts")
-        async with self._speech_lock:
-            detail = await self._output_speech(
-                run, reply, timeline=timeline, actions=actions, speech_override=speech_override,
-                voice_override=voice_override, speed_override=speed_override,
-                legacy_split=not (avatar_context and avatar_context.get("timeline")),
-            )
+        if live is not None and speaker is not None:
+            try:
+                live.update(str(_result_field(result, 'content', '') or ''), final=True)
+            except ValueError as exc:
+                raise _StageFailure('llm', str(exc)) from exc
+            detail = await speaker
+        else:
+            self._start_stage(run, "tts")
+            async with self._speech_lock:
+                detail = await self._output_speech(
+                    run, reply, timeline=timeline, actions=actions, speech_override=speech_override,
+                    voice_override=voice_override, speed_override=speed_override,
+                    legacy_split=not (avatar_context and avatar_context.get("timeline")),
+                )
         self._finish_stage(run, "tts", detail)
         run["status"] = "succeeded"
         run["error"] = None
@@ -1927,6 +2068,7 @@ class PipelineManager:
         actions: list[dict[str, str]] | None = None,
         speech_override: str = "", voice_override: str = "", speed_override: float | None = None,
         legacy_split: bool = False, prepared: list[bytes] | None = None,
+        live: LiveLines | None = None,
     ) -> str:
         """Shared output stage for chat replies and already-selected event phrases."""
         modules = self._config["modules"]
@@ -1961,7 +2103,6 @@ class PipelineManager:
         if avatar_active:
             run["avatar_active"] = True
 
-        stream_method = getattr(tts_adapter, "synth_stream", None)
         audio = b""
         stream_used = False
         segmented_result: dict[str, Any] | None = None
@@ -1986,7 +2127,7 @@ class PipelineManager:
                 tts_adapter, avatar_adapter if avatar_active else None,
                 run=run, segments=segments, playback_mode=playback_mode,
                 prefetch=pipeline["tts_prefetch"], prepared=prepared,
-                enter=animate and event == "service_start", farewell=farewell,
+                enter=animate and event == "service_start", farewell=farewell, live=live,
             )
             audio = segmented_result["audio"]
             played_system = segmented_result["played_system"]
@@ -1996,8 +2137,7 @@ class PipelineManager:
             segmented_result is None
             and prepared is None
             and playback_mode == "system"
-            and bool(pipeline.get("tts_streaming", True))
-            and callable(stream_method)
+            and self._can_stream(tts_adapter, speed_override)
             and not avatar_active
         ):
             try:
@@ -2005,12 +2145,14 @@ class PipelineManager:
                     tts_adapter,
                     speech_text,
                     voice=voice_override or None,
-                    speed=speed_override,
+                    speed=speed_override, run=run,
                 )
                 audio = wav_from_pcm(pcm, sample_rate)
                 stream_used = True
                 if event:
                     run["output_started"] = True
+            except _StageFailure:
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Streaming TTS failed, falling back to full synthesis: %s", exc

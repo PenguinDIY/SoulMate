@@ -31,6 +31,7 @@ DEFAULT_PIPELINE = {
     "max_audio_mb": 30,
     "max_text_chars": 8000,
     "tts_streaming": True,
+    "tts_live": False,
     "tts_timeline": True,
     "tts_prefetch": True,
     "tts_dynamic_speed": True,
@@ -236,7 +237,7 @@ def _normalize_pipeline(raw: Any, base: dict[str, Any] | None = None) -> dict[st
         result["max_audio_mb"] = _as_int(raw["max_audio_mb"], "max_audio_mb", 1, 200)
     if "max_text_chars" in raw:
         result["max_text_chars"] = _as_int(raw["max_text_chars"], "max_text_chars", 100, 20000)
-    for key in ("tts_streaming", "tts_timeline", "tts_prefetch", "tts_dynamic_speed",
+    for key in ("tts_streaming", "tts_live", "tts_timeline", "tts_prefetch", "tts_dynamic_speed",
                 "tts_dynamic_voice", "tts_avatar", "tts_actions"):
         if key in raw:
             result[key] = _as_bool(raw[key], key)

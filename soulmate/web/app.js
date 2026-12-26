@@ -388,7 +388,10 @@
     if (run.origin === 'announcement') badges.push(`<span class="tiny-badge">${esc(eventDef(run.event)?.label || run.event)}</span>`);
     if (run.audio_output === 'manual') badges.push('<span class="tiny-badge">手动回放</span>');
     if (run.tts_streaming) badges.push('<span class="tiny-badge">流式合成</span>');
-    if (run.avatar?.segments?.length) {
+    if (Number.isFinite(run.tts_first_pcm_ms)) badges.push(`<span class="tiny-badge">首包 ${run.tts_first_pcm_ms} ms</span>`);
+    if (run.tts_live) {
+      badges.push(`<span class="tiny-badge">边生成边说 · ${run.avatar?.segments?.length || 0} 段</span>`);
+    } else if (run.avatar?.segments?.length) {
       badges.push(`<span class="tiny-badge">表演时间线 · ${run.avatar.segments.length} 段</span>`);
     } else if (run.tts_segmented) {
       const count = Number(run.tts_segments);
@@ -1663,10 +1666,11 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     ],
     playback: [
       ['autoplay', '面板自动播放（备用）', '仅此浏览器 · 自动播放转给面板的条件播报和语音实验回复。'],
-      ['tts_streaming', '优先使用 PCM 流式播放', '用于系统播放且不分段、不同步 Avatar 的 CosyVoice 语音。释放显存前会预合成 WAV。'],
+      ['tts_live', '边生成边说', '仅 Animus + 系统播放。按正文句末提前开口，保留 Avatar 口型；对话不请求表演时间线、动作或动态音色和语速。'],
+      ['tts_streaming', '优先使用 PCM 流式播放', 'CosyVoice 系统播放、1× 语速且未同步形象时，单句或对话首段可边合成边播放。'],
     ],
     synthesis: [
-      ['tts_timeline', '表演时间线', 'Animus 按语意编排，条件语句按换行分段。每段合成一份 WAV。'],
+      ['tts_timeline', '表演时间线', 'Animus 按语意编排，条件语句按换行分段。边生成边说时仅影响条件语句。'],
       ['tts_prefetch', '提前合成下一段', '播放当前段时准备下一段，减少段间等待。'],
       ['clean_tts_text', '清理朗读文本', '合成前移除 Markdown、HTML 等标记。'],
     ],
@@ -1754,8 +1758,12 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     const avatarEnabled = state.config.modules.avatar.enabled;
     const sync = !manual && avatarEnabled && f.tts_avatar.checked;
     const pcm = mode === 'system' && form.dataset.kind === 'cosyvoice';
+    f.tts_live.disabled = mode !== 'system' || state.config.modules.llm.kind !== 'animus';
+    const live = !f.tts_live.disabled && f.tts_live.checked;
+    f.tts_dynamic_voice.disabled = live;
+    f.tts_dynamic_speed.disabled = live;
     f.tts_streaming.disabled = !pcm;
-    f.tts_prefetch.disabled = !f.tts_timeline.checked || manual || (mode === 'browser' && !sync);
+    f.tts_prefetch.disabled = (!live && !f.tts_timeline.checked) || manual || (mode === 'browser' && !sync);
     f.tts_avatar.disabled = manual || !avatarEnabled;
     f.tts_actions.disabled = !sync;
     f.autoplay.disabled = manual;
@@ -1770,8 +1778,10 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     const destination = {system: '系统扬声器', browser: '浏览器', manual: '手动回放'}[mode];
     const timeline = f.tts_timeline.checked && (state.config.modules.llm.kind === 'animus' || sync);
     let format = '完整 WAV';
-    if (timeline) format = '优先分段 WAV';
-    else if (pcm && f.tts_streaming.checked) format = sync ? 'WAV / PCM 自动选择' : '优先流式 PCM';
+    const stream = pcm && f.tts_streaming.checked && Number(f.speed.value) === 1;
+    if (live || timeline) {
+      format = (live ? '边生成边说' : '表演时间线') + (stream && !sync ? ' · 首段 PCM' : ' · 分段 WAV');
+    } else if (stream) format = sync ? 'WAV / PCM 自动选择' : '优先流式 PCM';
     $('#output-route').textContent = `${format}  →  ${destination}${sync ? '  +  Avatar' : ''}`;
     $('#playback-note').textContent = manual ? '只生成录音，不自动出声或驱动形象。在运行记录中手动播放。' :
       mode === 'system' ? '由运行 SoulMate 的设备出声。系统播放失败时可由面板接续播放。' :

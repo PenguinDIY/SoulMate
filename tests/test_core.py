@@ -2692,3 +2692,162 @@ def test_farewell_browser_fallback_waits_for_ack(tmp_path):
         assert [c["type"] for c in avatar.commands] == ["leave"]
 
     asyncio.run(shutdown())
+
+
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_live_sentence_played_before_llm_finishes(tmp_path, monkeypatch, sync, prefetch):
+    store = make_store(tmp_path, pipeline={"tts_live": True, "tts_prefetch": prefetch})
+    tts, avatar = FakeStreamingTTS(), FakeAvatar(ready=sync)
+    tts.audio = make_wav(rate=24000)
+    player = FakeStreamPlayer(24000)
+    monkeypatch.setattr(pipeline_module, "open_stream_player", lambda rate: player)
+    heard = threading.Event()
+    monkeypatch.setattr(pipeline_module, "play_wav_file", lambda *a, **kw: heard.set())
+
+    class Producer(FakeLLM):
+        supports_avatar_control = True
+
+        async def chat(self, message, *, on_delta, avatar=None):
+            assert avatar is None
+            on_delta("你好")
+            on_delta("！")
+            for _ in range(100):
+                if heard.is_set() or player.finished:
+                    break
+                await asyncio.sleep(0.01)
+            assert heard.is_set() if sync else player.finished
+            on_delta("你好！今天")
+            return LLMResult(content="你好！你好！今天真好")
+
+    with TestClient(make_app(store, {"llm": Producer(), "tts": tts, "avatar": avatar})) as client:
+        run = wait_for_run(client, client.post("/api/pipeline/text", json={"text": "嗨"}).json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert run["tts_live"] and run["tts_segments"] == 3
+        assert tts.texts == ["你好！", "你好！", "今天真好"]
+        assert run["reply_for_speech"] == run["reply"] == "你好！你好！今天真好"
+        assert wav_duration(client.get(run["output_audio_url"]).content) == pytest.approx(.6 if sync else .5)
+        if sync:
+            commands = [c for c in avatar.commands if c["type"] == "speak"]
+            assert [c["text"] for c in commands] == tts.texts
+            assert all(c["muted"] and c["audio"] for c in commands)
+            assert not tts.streamed
+        else:
+            assert run["tts_streaming"] and run["tts_buffer_ms"] == 120
+            assert run["tts_first_write_ms"] >= run["tts_first_pcm_ms"]
+
+
+def test_live_clean_controls_and_limit():
+    from soulmate.live import LiveLines
+    lines = LiveLines(True)
+    lines.update("价格是3.")
+    assert not lines.parts
+    lines.update("价格是3.5元。<avatar>秘密！")
+    assert [s["text"] for s in lines.parts] == ["价格是3.5元。"]
+    lines.update("价格是3.5元。<avatar>秘密！</avatar>好。" + "继续。" * 40, final=True)
+    assert len(lines.parts) == 32
+    assert "秘密" not in str(lines.parts)
+    assert sum(x["text"].count("继续") for x in lines.parts) == 40
+
+
+def test_live_changed_prefix_does_not_replay(tmp_path):
+    store = make_store(tmp_path, pipeline={"tts_live": True})
+    tts = FakeTTS()
+
+    class Revised(FakeLLM):
+        async def chat(self, message, *, on_delta):
+            on_delta("先说这句。")
+            await asyncio.sleep(.05)
+            return LLMResult(content="不一样的回复。")
+
+    with TestClient(make_app(store, {"llm": Revised(), "tts": tts})) as client:
+        run = wait_for_run(client, client.post("/api/pipeline/text", json={"text": "嗨"}).json()["run"]["id"])
+        assert run["status"] == "failed" and "revised" in run["error"]
+        assert not any(s["status"] == "running" for s in run["stages"])
+        assert tts.texts == ["先说这句。"]
+
+
+def test_animus_done_releases_tts_before_memory_eof():
+    async def check():
+        speech = asyncio.Event()
+        drained = asyncio.Event()
+
+        class Events(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'event: delta\ndata: {"text":"draft"}\n\nevent: avatar\ndata: {"speech":{"text":"old"}}\n\n'
+                yield b'event: done\ndata: {"content":"verified","avatar":null}\n\n'
+                await asyncio.wait_for(speech.wait(), 1)
+                yield b'event: memory\ndata: {"saved":true}\n\n'
+                drained.set()
+
+        adapter = AnimusAdapter({"base_url": "http://animus.test", "options": {"session_mode": "new"}})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=Events()))) as http:
+            adapter._http = http
+            async with pipeline_module._chat_result(adapter, "go", {}) as result:
+                assert result.content == "verified" and not result.avatar
+                assert not drained.is_set()
+                speech.set()
+            assert drained.is_set()
+    asyncio.run(check())
+
+
+def test_live_synthesis_failure_stops_pending_sse(tmp_path):
+    store = make_store(tmp_path, pipeline={"tts_live": True})
+    closed = threading.Event()
+
+    class Pending(FakeLLM):
+        async def chat(self, message, *, on_delta):
+            try:
+                on_delta("这句合成失败。")
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    tts = FakeTTS(error=AdapterError("voice unavailable"))
+    with TestClient(make_app(store, {"llm": Pending(), "tts": tts})) as client:
+        run = wait_for_run(client, client.post("/api/pipeline/text", json={"text": "嗨"}).json()["run"]["id"])
+        assert closed.is_set() and run["status"] == "failed"
+        assert "voice unavailable" in run["error"]
+        assert len(tts.texts) == 2 and not any(s["status"] == "running" for s in run["stages"])
+
+
+def test_adaptive_startup_buffer_and_short_final_flush(tmp_path, monkeypatch):
+    manager = pipeline_module.PipelineManager(make_store(tmp_path))
+    player = FakeStreamPlayer(24000)
+    monkeypatch.setattr(pipeline_module, "open_stream_player", lambda rate: player)
+    clock = iter([0, .1, 1.2, 1.2, 2, 2.1, 2.1])
+    monkeypatch.setattr(pipeline_module, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+
+    async def check():
+        tts = FakeStreamingTTS(chunks=[b"\x00" * 1001, b"\x00" * 5001])
+        await manager._stream_tts(tts, "慢速供音", run={})
+        assert manager._pcm_buffer_ms == 600
+        await manager._stream_tts(FakeStreamingTTS(chunks=[b"\x00" * 800]), "短句", run={})
+        assert manager._pcm_buffer_ms == 480
+        assert [len(chunk) for chunk in player.chunks] == [6002, 800]
+    asyncio.run(check())
+
+
+def test_stream_interrupted_after_first_write_never_replays(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    tts = FakeStreamingTTS(chunks=[b"\x00\x00" * 4800], stream_error=AdapterError("disconnected"))
+    player = FakeStreamPlayer(24000)
+    monkeypatch.setattr(pipeline_module, "open_stream_player", lambda rate: player)
+    with TestClient(make_app(store, {"llm": FakeLLM(content="一次"), "tts": tts})) as client:
+        run = wait_for_run(client, client.post("/api/pipeline/text", json={"text": "嗨"}).json()["run"]["id"])
+        assert run["status"] == "failed" and "disconnected" in run["error"]
+        assert player.aborted and player.chunks and tts.texts == ["一次"]
+
+
+@pytest.mark.parametrize("speed", [1.0, 1.2])
+def test_timeline_pcm_only_at_unit_speed(tmp_path, monkeypatch, speed):
+    store = make_store(tmp_path)
+    llm = AvatarLLM(content="你好呀！", avatar={"segments": [{"text": "你好呀！", "speed": speed}]})
+    tts = FakeStreamingTTS()
+    monkeypatch.setattr(pipeline_module, "open_stream_player", FakeStreamPlayer)
+    with TestClient(make_app(store, {"llm": llm, "tts": tts})) as client:
+        run = wait_for_run(client, client.post("/api/pipeline/text", json={"text": "嗨"}).json()["run"]["id"])
+        assert run["status"] == "succeeded", run
+        assert tts.streamed == (speed == 1.0)
+        assert tts.texts == ["你好呀！"]
+        assert run["avatar"]["segments"][0]["duration_ms"] == (100 if speed == 1 else 200)

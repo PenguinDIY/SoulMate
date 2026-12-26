@@ -176,10 +176,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 使用前必须先在 **CosyVoice 自身 WebUI 保存至少一个音色**；SoulMate 不提供创建音色的接口。选项：`voice`（已保存音色名；留空则自动使用 `/api/voices` 返回的第一个音色，没有保存音色时 TTS 阶段失败并提示先保存）、`speed`（默认 `1.0`，`0.5`–`2.0`）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。健康检查/音色列表使用 `/api/health`、`/api/voices`。
 
-- **流式 + 系统播放（默认）**：`tts_playback=system`、`tts_streaming=true`、无分段且未同步 Avatar 时，`cosyvoice` 请求 `POST /api/tts`，发送 `stream: true`、`format: "pcm"`；适配器读取 `X-Sample-Rate` 响应头，把每个 PCM 分块立即送入主机系统播放器，同时累积为最终的 `<run>.output.wav` 供页面回放。Windows 使用系统 `waveOut` API 直接流式播放，不依赖浏览器或额外播放器；Linux/macOS 依次尝试 `ffplay`、`mpv`、`aplay` 读取 stdin。系统播放失败时才回退到浏览器，并在运行记录里保留完整 WAV 与 `playback_error`。
-- **表演时间线**：更新并重启 Animus 和 SoulMate，选择 `animus` 适配器并保持 `tts_timeline=true`。优先使用 `avatar.segments`，一段一次 WAV 合成，不二次切句。`system` 由主机播放，`browser` 由就绪的 Avatar 逐段播放；纯浏览器无 Avatar 时回放合并后的 WAV。
-- **兼容模式**：同时关闭时间线和 PCM 流式播放后整段合成。Animus 未返回有效时间线时，保留旧版 `speech`/`actions` 或普通正文，不按字数硬切；没有就绪的 Avatar 时可回退流式 PCM。仅不支持 Avatar 控制的其他 LLM 在 Avatar 同步且时间线开启时沿用标点分句。
-- 每段合成失败时原地重试一次，再失败则标记 TTS 阶段失败并报告段号，不从头重播。普通 PCM 流式失败仍可能回退完整合成。
+- **边生成边说**：在「语音输出」选择系统播放并打开此项，保存后生效。仅适用于 Animus 对话，默认关闭。收到正文完整句子即可合成和播放，尾句等最终回复，最多 32 段。前面的话一旦播放就无法撤回；若服务改写了已提交的前缀，本轮停止，不重播。此模式不请求表演时间线、额外动作或动态音色/语速，仍可按句同步 Avatar 口型。条件语句不受影响。
+- **表演时间线**：关闭「边生成边说」并保持 `tts_timeline=true` 可保留 Animus 的语义分段、动作和语音参数。收到最终 `done` 即可开始处理，不必等记忆总结。同步 Avatar 时每段发送一份完整 WAV，系统播放时形象静音；浏览器模式由就绪的 Avatar 播放，否则由面板播放合并录音。
+- **流式 + 系统播放**：打开 `tts_streaming`，没有同步 Avatar 且有效语速为 1× 时，CosyVoice 可流式合成整句或对话首段。PCM 启播缓冲初始 120 ms，按历史供音间隔在 100–600 ms 之间调整；不足阈值的短句在流结束时立即提交。首段音频收齐后可在播放期间预合成下一段 WAV。最终仍保存整轮录音。运行记录中的 `tts_first_pcm_ms` 和 `tts_first_write_ms` 分别表示从发起流式合成到收到音频、首次提交播放器的时间，不含 LLM 耗时，也不是实测声卡出声时间。
+- **兼容模式**：同时关闭边生成边说、时间线和 PCM 流式播放后整段合成。Animus 未返回有效时间线时，保留旧版 `speech`/`actions` 或普通正文，不按字数硬切；没有就绪的 Avatar 时可回退流式 PCM。仅不支持 Avatar 控制的其他 LLM 在 Avatar 同步且时间线开启时沿用标点分句。
+- 每段合成失败时原地重试一次，再失败则标记 TTS 阶段失败并报告段号，不从头重播。PCM 在首次提交播放器前失败可回退完整合成；提交后再断流则停止，避免从头重复播放。
 
 若管线的 `clean_tts_text` 开启，合成前会移除代码块、HTML、URL、Markdown 图片/链接语法、强调符号和 emoji；原始回复仍原样写入运行记录。
 
@@ -217,9 +218,10 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 | `clean_tts_text` | `true` | 布尔 | 合成前清理 Markdown、HTML、URL 和 emoji |
 | `max_audio_mb` | `30` | 1–200 | 单次上传或 KWS 录音大小上限 |
 | `max_text_chars` | `8000` | 100–20000 | 文本输入字符上限 |
-| `tts_timeline` | `true` | 布尔 | 向 Animus 请求语义时间线；按段生成 WAV，不做段内 PCM 流式播放 |
+| `tts_live` | `false` | 布尔 | Animus + 系统播放时，按增量正文提前开口，覆盖对话时间线 |
+| `tts_timeline` | `true` | 布尔 | 向 Animus 请求语义时间线；条件语句按换行分段 |
 | `tts_prefetch` | `true` | 布尔 | 播放当前段时提前合成下一段，关闭则等待上一段播放完成 |
-| `tts_streaming` | `true` | 布尔 | 无分段、未同步 Avatar 且由系统播放时，优先使用 PCM 流式合成 |
+| `tts_streaming` | `true` | 布尔 | 系统播放且未同步 Avatar 时，普通语速的单句或对话首段优先 PCM |
 | `tts_dynamic_voice` / `tts_dynamic_speed` | `true` | 布尔 | 允许 Animus 指定音色 / 语速；关闭后使用语音输出中设置的默认值 |
 | `tts_avatar` / `tts_actions` | `true` | 布尔 | 发送对话音频和台词给 Avatar / 允许额外的表情与动作 |
 | `tts_playback` | `system` | `system` / `browser` / `manual` | 系统扬声器 / 浏览器（优先 Avatar 显示页）/ 仅生成音频供手动回放 |
