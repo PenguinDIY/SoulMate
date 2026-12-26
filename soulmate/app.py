@@ -223,6 +223,15 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"remote": result}
 
+    @app.post("/api/voice/memory")
+    async def voice_memory(payload: dict[str, Any] = Body(...)):
+        # Bulk changes never trigger sound effects that could reload a model.
+        action = payload.get("action")
+        if action not in ("load", "offload"):
+            raise HTTPException(status_code=400, detail="无效的显存操作")
+        results = await manager.resources.move(["asr", "tts"], action)
+        return {"results": results, "ok": all(row.get("ok", False) for row in results if not row.get("skipped"))}
+
     @app.post("/api/modules/{role}/actions")
     async def module_action(role: str, payload: dict[str, Any] = Body(...)):
         adapter = get_adapter(role)
@@ -238,7 +247,15 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             # otherwise /api/tts would load it straight back in.
             prepared = await prepare_offload_announcement(adapter)
         try:
-            result = await remote_action(payload)
+            if role == "asr" and action in ("load", "offload"):
+                result, = await manager.resources.move([role], action)
+                if not result.get("ok"):
+                    raise AdapterError(result["message"])
+            elif role == "tts" and action in ("load", "offload"):
+                async with manager.resources.lock:
+                    result = await remote_action(payload)
+            else:
+                result = await remote_action(payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except AdapterError as exc:

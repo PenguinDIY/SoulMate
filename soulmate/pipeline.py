@@ -36,6 +36,7 @@ from .keywords import sync_kws_keywords
 from .live import LiveLines
 from .timeline import MAX_SEGMENTS, joined_lines, performance_segments
 from .playback import open_stream_player, play_wav_file
+from .resources import ResourceManager
 from .launcher import (
     LaunchError,
     build_launch_command,
@@ -201,6 +202,7 @@ class PipelineManager:
         self._announcements: list[dict[str, Any]] = []
         self._announcement_next_id = 1
         self._speech_lock = asyncio.Lock()
+        self.resources = ResourceManager(self)
         self._pcm_buffer_ms = 120
         self._service_stop_emitted = False
         self._auto_launch_results: list[dict[str, Any]] = []
@@ -328,7 +330,8 @@ class PipelineManager:
             role: create_adapter(role, config["modules"][role]) for role in ROLE_ORDER
         }
         await self._stop_watcher()
-        async with self._run_lock, self._speech_lock:
+        await self.resources.stop_guard()
+        async with self._run_lock, self._speech_lock, self.resources.lock:
             old_adapters = self._adapters
             self._config = config
             self._adapters = new_adapters
@@ -343,6 +346,7 @@ class PipelineManager:
                     logger.exception("Could not close a retired adapter")
         self._prune_runs()
         self._start_watcher()
+        self.resources.start_guard()
 
     async def start(self) -> None:
         await self._stop_watcher()
@@ -355,8 +359,11 @@ class PipelineManager:
             }
             self._adapters_closed = False
         self._start_watcher()
+        self.resources.start_guard()
 
     async def stop(self) -> None:
+        if self._adapters_closed:
+            return
         self._shutdown = True
         await self._stop_watcher()
         tasks = list(self._tasks)
@@ -364,6 +371,7 @@ class PipelineManager:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self.resources.shutdown()
         for adapter in self._adapters.values():
             close = getattr(adapter, "aclose", None)
             if not callable(close):
@@ -517,7 +525,8 @@ class PipelineManager:
 
     def launch_local_module(self, role: str) -> dict[str, Any]:
         with self._process_operation(role) as module:
-            return launch_module(role, module, self.data_dir / "logs")
+            return launch_module(role, module, self.data_dir / "logs",
+                                 on_started=lambda proc: self.resources.remember(role, proc))
 
     def stop_local_module(self, role: str) -> dict[str, Any]:
         with self._process_operation(role) as module:
@@ -537,7 +546,8 @@ class PipelineManager:
             host, port = _connect_host(launch["host"]), int(launch["port"])
             if _tcp_listening(host, port):
                 raise LaunchError(f"端口 {port} 仍被占用，未启动新进程")
-            started = launch_module(role, module, self.data_dir / "logs", builder=lambda *_: command)
+            started = launch_module(role, module, self.data_dir / "logs", builder=lambda *_: command,
+                                    on_started=lambda proc: self.resources.remember(role, proc))
             return {"ok": started["state"] == "running", "stop": stopped, "launch": started}
 
     def _stop_module_processes(self, role: str, module: dict[str, Any]) -> dict[str, Any]:
@@ -723,6 +733,9 @@ class PipelineManager:
         self._auto_launch_results = []
         if self._config["pipeline"].get("auto_launch_modules", True):
             self._auto_launch_results = await self._launch_batch(automatic=True)
+            task = asyncio.create_task(self.resources.resume(self._auto_launch_results), name="voice-restore")
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
             for item in self._auto_launch_results:
                 logger.info("Startup auto-launch %s: %s (%s)", item["role"], item["state"], item["message"])
         return self.auto_launch_status()
@@ -802,7 +815,8 @@ class PipelineManager:
             if not find_kws_processes(port):
                 break
             time.sleep(0.2)
-        launched = launch_module("wake", module, self.data_dir / "logs")
+        launched = launch_module("wake", module, self.data_dir / "logs",
+                                 on_started=lambda proc: self.resources.remember("wake", proc))
         running = launched.get("state") == "running"
         warning = None
         if not running:

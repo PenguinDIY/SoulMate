@@ -747,7 +747,7 @@ def test_wake_word_sync_restarts_the_kws_service_process(tmp_path, monkeypatch):
     monkeypatch.setattr(
         pipeline_module,
         "launch_module",
-        lambda role, module, log_dir: launched.update(
+        lambda role, module, log_dir, **kwargs: launched.update(
             {"role": role, "log_dir": str(log_dir)}
         )
         or {"state": "running", "pid": 333, "log_path": "logs/wake.log"},
@@ -2601,7 +2601,7 @@ def test_single_module_stop_restart_routes(tmp_path, monkeypatch, role):
         calls.append("validate")
         return command
 
-    def launch(selected, config, log_dir, *, builder):
+    def launch(selected, config, log_dir, *, builder, on_started):
         assert selected == role and builder(selected, config) is command
         calls.append("launch")
         return {"role": selected, "pid": 678, "state": "running"}

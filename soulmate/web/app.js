@@ -574,7 +574,7 @@ function renderModuleTabs() {
     if (!meta || !draft) return;
     const kinds = meta.kinds.map((item) => `<option value="${esc(item.kind)}" ${item.kind === draft.kind ? 'selected' : ''}>${esc(item.label)}</option>`).join('');
     const options = JSON.stringify(draft.options || {}, (key, value) =>
-      role === 'tts' && ['voice', 'speed'].includes(key) ? undefined : value, 2);
+      (role === 'tts' && ['voice', 'speed'].includes(key)) || (draft.kind === 'asr' && key === 'backend') ? undefined : value, 2);
     const apiHint = draft.has_api_key ? `已保存：${esc(draft.api_key_preview || '')}。留空保持不变。` : '未设置。仅在反向代理要求鉴权时填写。';
     const manual = draft.kind === 'manual';
     const launch = draft.launch || {};
@@ -626,6 +626,9 @@ function renderModuleTabs() {
             <div class="help">${apiHint}</div>
             <label class="check-line"><input type="checkbox" name="clear_api_key" ${draft.clear_api_key ? 'checked' : ''}><span>清除已保存的密钥</span></label>
           </div>
+          ${draft.kind === 'asr' ? `<label class="field is-full"><span class="field-label">本地推理后端</span>
+            <select name="asr_backend">${selectOptions({funasr: 'FunASR（默认）', onnx_cpu: 'ONNX · CPU', onnx_cuda: 'ONNX · CUDA', onnx_int8: 'ONNX · CPU INT8（实验）'}, draft.options.backend || 'funasr')}</select>
+            <small class="help">切换后需保存并重启 ASR。请先导出 ONNX 权重；下方远端状态显示实际使用的后端。</small></label>` : ''}
           <div class="field is-full">
             <span class="field-label">管线选项（JSON）</span>
             <textarea name="options_json" spellcheck="false">${esc(options)}</textarea>
@@ -701,6 +704,7 @@ function renderModuleTabs() {
           delete parsed.voice;
           delete parsed.speed;
         }
+        if (draft.kind === 'asr' && field('asr_backend')) parsed.backend = field('asr_backend').value;
         draft.options = parsed;
       }
     } catch (err) {
@@ -987,12 +991,26 @@ function renderModuleTabs() {
     const health = remote.health || {};
     const badge = `<span class="badge ${health.ok ? 'ok' : 'err'}">${health.ok ? '服务可达' : '不可达'}</span>`;
     let body = remoteGenericHtml(remote);
+    if (role === 'asr' && health.info?.backend) {
+      const off = remote.offload;
+      const label = off?.paused ? '游戏保护中' : off?.enabled ? (off.loaded ? '显存' : '已换出') : 'CPU';
+      const vram = health.info.backend === 'funasr' ? off?.torch_vram_allocated_mb : off?.process_vram_mb;
+      body = `<div class="remote-block"><div class="remote-title">${esc(health.info.backend)} · ${esc(health.info.device)}
+        <span class="tiny-badge">${label}${Number.isFinite(vram) ? ` · ${Math.round(vram)} MB` : ''}</span></div>
+        ${health.info.backend_error ? `<div class="error-banner">${esc(health.info.backend_error)}</div>` : ''}
+        ${off?.enabled ? `<button class="btn btn-ghost" type="button" data-asr-memory="${off.loaded ? 'offload' : 'load'}" ${off.active_requests ? 'disabled' : ''}>${off.loaded ? '释放识别显存' : '加载识别模型'}</button>` : ''}</div>`;
+    }
     if (role === 'wake' && remote.capabilities && remote.capabilities.settings) body = remoteKwsHtml(remote);
     if (role === 'llm' && remote.capabilities && remote.capabilities.personas) body = remoteAnimusHtml(remote);
     if (role === 'tts' && remote.capabilities && remote.capabilities.voices) body = remoteVoicesHtml(remote);
     if (role === 'avatar' && remote.capabilities && remote.capabilities.display) body = remoteAvatarHtml(remote);
     const detail = health.detail ? `<div class="error-banner">${esc(health.detail)}</div>` : '';
     wrap.innerHTML = `<div class="card-head"><div><span class="eyebrow">REMOTE</span><h2>远端状态与设置</h2></div>${badge}</div>${detail}${body}`;
+  }
+
+  function selectOptions(options, selected) {
+    return Object.entries(options).map(([value, label]) =>
+      `<option value="${esc(value)}" ${selected === value ? 'selected' : ''}>${esc(label)}</option>`).join('');
   }
 
   function renderPipelinePanel() {
@@ -1006,6 +1024,17 @@ function renderModuleTabs() {
         <div class="field"><span class="field-label">最大输入文本长度</span><input type="number" name="max_text_chars" min="100" max="20000" value="${esc(p.max_text_chars)}"></div>
         <div class="field"><button class="btn btn-ghost" type="button" data-view="output">语音输出设置 →</button></div>
         <div class="field is-full"><label class="check-line"><input type="checkbox" name="auto_launch_modules" ${p.auto_launch_modules ? 'checked' : ''}><span>启动 SoulMate 时自动拉起未运行的本地模块</span><small>只处理已启用、支持本地启动且配置了项目路径的模块；端口已在监听时不会重复启动。</small></label></div>
+        <label class="field is-full"><span class="field-label">退出 SoulMate 后</span>
+          <select name="residency">${selectOptions({keep: '后台常驻（默认）', eco: '节能常驻', stop: '关闭本次启动的模块', custom: '逐模块设置'}, p.residency)}</select>
+          <small class="help">节能常驻：换出本机 ASR 和 CosyVoice，保留 Animus，关闭本次启动的 KWS 和 Avatar。关闭操作不接管外部进程。</small></label>
+        <div class="field is-full" id="exit-options" ${p.residency === 'custom' ? '' : 'hidden'}>
+          ${ROLES.map(role => `<label class="check-line"><span>${ROLE_SHORT[role]}</span><select name="exit_${role}">${selectOptions({keep: '保留', stop: '关闭', ...(['asr', 'tts'].includes(role) ? {offload: '换出显存'} : {})}, p.exit_actions?.[role])}</select></label>`).join('')}
+        </div>
+        <div class="field is-full"><label class="check-line"><input type="checkbox" name="asr_game_guard" ${p.asr_game_guard ? 'checked' : ''}><span>识别模型联动游戏保护</span><small>主控运行时，跟随本机 CosyVoice 的游戏状态暂停并恢复 GPU 识别。</small></label></div>
+        <div class="field is-full"><div class="module-actions">
+          <button class="btn btn-ghost" type="button" data-memory="offload">释放语音显存</button>
+          <button class="btn btn-ghost" type="button" data-memory="load">加载语音模型</button>
+        </div><small class="help">按顺序操作本机 ASR 和 CosyVoice，不触发语音播报；忙碌或不支持的模型不会强制搬运。</small></div>
         <div class="field is-full"><button class="btn btn-primary" type="submit">保存管线偏好</button></div>
       </form>`;
   }
@@ -1652,6 +1681,21 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     }
   }
 
+  async function moveVoiceMemory(action) {
+    const buttons = $$('[data-memory]');
+    buttons.forEach(button => button.disabled = true);
+    try {
+      const result = await request('/api/voice/memory', { method: 'POST', body: { action } });
+      toast(result.results.map(item => `${ROLE_SHORT[item.role]}：${item.message || (item.changed ? '已搬运' : '状态未变')}`).join('；'), result.ok ? 'success' : 'error');
+      await refreshStatus();
+      if (['asr', 'tts'].includes(state.selectedRole)) await loadRemote(state.selectedRole);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      buttons.forEach(button => button.disabled = false);
+    }
+  }
+
   async function toggleOffload() {
     const button = $('#sidebar-offload-toggle');
     const { item, offload } = ttsOffloadInfo();
@@ -1866,6 +1910,10 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     const viewTarget = event.target.closest('[data-view]');
     if (viewTarget) { navigate(viewTarget.dataset.view); return; }
     if (event.target.closest('#sidebar-offload-toggle')) { toggleOffload(); return; }
+    const memory = event.target.closest('[data-memory]');
+    if (memory) { moveVoiceMemory(memory.dataset.memory); return; }
+    const asrMemory = event.target.closest('[data-asr-memory]');
+    if (asrMemory) { remoteAction('asr', { action: asrMemory.dataset.asrMemory }); return; }
     const gotoRole = event.target.closest('[data-goto-role]');
     if (gotoRole) { state.selectedRole = gotoRole.dataset.gotoRole; navigate('modules'); return; }
     const tab = event.target.closest('[data-module-tab]');
@@ -1990,6 +2038,9 @@ async function onSubmit(event) {
         max_audio_mb: Number(form.elements.max_audio_mb.value),
         max_text_chars: Number(form.elements.max_text_chars.value),
         auto_launch_modules: form.elements.auto_launch_modules.checked,
+        residency: form.elements.residency.value,
+        asr_game_guard: form.elements.asr_game_guard.checked,
+        exit_actions: Object.fromEntries(ROLES.map(role => [role, form.elements[`exit_${role}`].value])),
       };
       try {
         const data = await request('/api/config', { method: 'PUT', body: { pipeline: payload } });
@@ -2005,6 +2056,9 @@ async function onSubmit(event) {
 
   function onChange(event) {
     const target = event.target;
+    if (target.matches('#pipeline-form select[name="residency"]')) {
+      $('#exit-options').hidden = target.value !== 'custom';
+    }
     if (target.matches('#module-form select[name="kind"]')) {
       const role = state.selectedRole;
       captureModuleForm(role);

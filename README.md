@@ -168,6 +168,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 选项：`model`（传给 ASR，默认 `sensevoice`）、`language`（`auto`/`zh`/`en`/`yue`/`ja`/`ko`，`auto` 不发送语言字段）、`response_format`（`verbose_json` 默认，或 `json`）、`timeout_seconds`（默认 `120` 秒，`10`–`600`）。本地 `asr` 请求 `POST /v1/audio/transcriptions`；`openai_asr` 的基地址须包含 `/v1`，请求 `POST /audio/transcriptions`。健康检查分别使用 `/health` 和 `/models`；模型加载期间模块可能返回 `loading`，此时尚未就绪。
 
+本地 ASR 的「推理后端」仅用于本地启动，保存后重启 ASR 生效，默认 `funasr`。在 ASR 仓库中用其 Python 环境执行 `python scripts/export_onnx.py` 后可选 `onnx_cpu`、`onnx_cuda`、`onnx_int8`。CUDA 和 INT8 选项分别要求匹配的显卡环境和量化模型。ONNX 走轻量能量分段，时间边界、富文本和识别结果可能不同，尤其是量化版本；选择后请核对远端卡片中的实际后端和回退原因。未安装 ONNX 也可继续用原后端。
+
 ### Animus（对话）
 
 选项：`session_mode`（`latest` 默认，先读 Animus 会话列表并把最新一条的 `sessionId` 随消息发送以延续上下文；`new` 每轮不携带会话 ID）、`timeout_seconds`（默认 `180` 秒，`10`–`900`）。远端卡片读取 `/api/providers`（provider、默认 provider/model、推理档位、协议）、`/api/personas` 与 `/api/persona`（人格预设、当前人格及内容）、`/api/sessions`（最近会话，最多展示 20 条）。可执行“切换人格”“设为默认模型”“重置最新会话”。厂商的 API Key、base URL 等由上游 Animus 维护，SoulMate 不保存；每次运行的 `session_id` 会记入结果。聊天走 `POST /api/chat`（SSE），解析 `meta`、`delta`、`reasoning`、`done`、`error`、`state`、`memory` 等事件。
@@ -274,7 +276,11 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 
 `auto_launch_modules` 可在面板「模块管理 → 管线偏好」关闭。自动拉起和手动“一键启动”都不会接管或停止已运行的模块进程。
 
-在“模块管理 → 本地服务管理”点击“启动”时，面板会先保存当前模块配置，然后以**独立进程**拉起该项目；启动输出写入 `data/logs/<role>.log`。启动后用“测试连接”或模块状态查看服务是否就绪，必要时直接查看日志文件。顶部“一键启动”会优先调度合成、ASR，并行启动五个可本地启动的项目，跳过 `openai_*` / `manual` 等不支持本地的适配器，并用顶部显示约 3 秒的消息汇总每个模块的结果；“一键关闭”会按模块配置的端口和对应的命令行特征（如 `kws.server`、`app.server`、`src/server.js`、`webui.py`）查找本地进程并结束，同时清理残留的重复实例。停止只匹配本地主机、Python/Node 进程、端口/项目路径特征，不会在端口配置错误时贸然结束其它服务；远程主机上的模块不支持从这里关闭。模块进程不与 SoulMate 生命周期绑定，配置热切换或保存不会自动停止已运行的模块。KWS / ASR / CosyVoice 的启动方式依赖 PowerShell，Animus 与 Avatar 依赖 Node.js；`openai_*` 适配器没有本地项目，不能从这里启动。“关闭”和“重启”只操作当前模块，使用已保存的配置，不会保存页面上的草稿。重启前先校验项目和运行时；模块未运行时直接启动，停止失败或端口仍占用时中止。更换端口前应先关闭旧进程，再保存新端口并启动。CosyVoice 的启动脚本固定监听 `0.0.0.0`，绑定 IP 仅用于同步 Base URL。
+**退出与常驻**：在「模块管理 → 管线偏好」设置 `pipeline.residency`。`keep`（默认）保留服务；`stop` 只关闭本次由主控创建且启动进程仍存活的服务树，不根据端口回收外部服务；`eco` 停止本次启动的 KWS 和 Avatar，保留 Animus，换出本机可搬运的语音模型；`custom` 按 `exit_actions` 为每个角色设置 `keep` / `stop`，ASR 和 TTS 还可选择 `offload`。仅正常退出时执行，手工关闭模块不受影响。节能策略也会作用于已复用的本机模型；若下次自动拉起时发现服务仍在监听，会按原策略尝试后台回载。模型推理忙时跳过，不强行中断。
+
+**显存联动**：`POST /api/voice/memory` 接收 `{"action":"offload"}` 或 `{"action":"load"}`，面板也提供对应按钮。按 ASR、TTS 顺序执行且不触发播报；不支持的服务和固定 CPU 后端跳过。`pipeline.asr_game_guard` 默认关闭，开启后主控每 3 秒读取本机 CosyVoice 的游戏保护状态，联动暂停原本在显卡上的 ASR 并在游戏结束后恢复。ASR 暂停时转写返回 503。主控异常退出后若仍暂停，可在识别卡片手动加载。ONNX Runtime 显存不能由 PyTorch 统计。
+
+在“模块管理 → 本地服务管理”点击“启动”时，面板会先保存当前模块配置，然后以**独立进程**拉起该项目；启动输出写入 `data/logs/<role>.log`。启动后用“测试连接”或模块状态查看服务是否就绪，必要时直接查看日志文件。顶部“一键启动”会优先调度合成、ASR，并行启动五个可本地启动的项目，跳过 `openai_*` / `manual` 等不支持本地的适配器，并用顶部显示约 3 秒的消息汇总每个模块的结果；“一键关闭”会按模块配置的端口和对应的命令行特征（如 `kws.server`、`app.server`、`src/server.js`、`webui.py`）查找本地进程并结束，同时清理残留的重复实例。停止只匹配本地主机、Python/Node 进程、端口/项目路径特征，不会在端口配置错误时贸然结束其它服务；远程主机上的模块不支持从这里关闭。默认保留模块进程；选择退出策略后仅在正常退出时执行，配置热切换或保存不会自动停止已运行的模块。KWS / ASR / CosyVoice 的启动方式依赖 PowerShell，Animus 与 Avatar 依赖 Node.js；`openai_*` 适配器没有本地项目，不能从这里启动。“关闭”和“重启”只操作当前模块，使用已保存的配置，不会保存页面上的草稿。重启前先校验项目和运行时；模块未运行时直接启动，停止失败或端口仍占用时中止。更换端口前应先关闭旧进程，再保存新端口并启动。CosyVoice 的启动脚本固定监听 `0.0.0.0`，绑定 IP 仅用于同步 Base URL。
 
 侧栏“退出服务”会先弹出确认框，然后调用 `POST /api/shutdown`；通过 `python -m soulmate` 启动时，面板请求会在约 0.3 秒后让 Uvicorn 退出，并在关闭客户端连接前播放“退出服务”条件语句。若使用其他 ASGI 宿主且未接入关闭回调，接口返回 400 并提示当前启动方式不支持从面板退出。
 

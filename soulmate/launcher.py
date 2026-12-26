@@ -269,6 +269,9 @@ def build_launch_command(role: str, module: dict[str, Any]) -> LaunchCommand:
     if role == "wake":
         command += ["-HostAddress", host, "-Port", str(port), "-NoBrowser"]
     elif role == "asr":
+        backend = (module.get("options") or {}).get("backend")
+        if backend:
+            env["ASR_BACKEND"] = backend
         command += ["-HostAddress", host, "-Port", str(port)]
     elif role == "tts":
         command += ["-Port", str(port)]
@@ -506,11 +509,12 @@ def launch_module(
     *,
     builder=build_launch_command,
     settle_seconds: float = 0.25,
+    on_started=None,
 ) -> dict[str, Any]:
     """Start a downstream project as an independent, detached process.
 
-    Output is redirected to a log file; the process is not owned by SoulMate's
-    lifecycle, so stopping or restarting SoulMate does not stop the module.
+    Output is redirected to a log file. A caller may retain the live launcher
+    handle for opt-in shutdown; do not infer ownership from the listening port.
     """
     launch = builder(role, module)
     log_path = Path(log_dir) / f"{role}.log"
@@ -569,6 +573,8 @@ def launch_module(
         time.sleep(settle_seconds)
     exit_code = process.poll()
     if exit_code is None:
+        if on_started is not None:
+            on_started(process)
         threading.Thread(
             target=_reap,
             args=(process,),

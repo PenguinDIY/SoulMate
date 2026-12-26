@@ -40,6 +40,9 @@ DEFAULT_PIPELINE = {
     "tts_actions": True,
     "tts_playback": "system",
     "auto_launch_modules": True,
+    "residency": "keep",
+    "exit_actions": {role: "keep" for role in ROLE_ORDER},
+    "asr_game_guard": False,
 }
 DEFAULT_WAKE_WORDS = ["你好小智"]
 _ANNOUNCEMENT_LIMIT = 100
@@ -249,6 +252,20 @@ def _normalize_pipeline(raw: Any, base: dict[str, Any] | None = None) -> dict[st
         if playback not in ("system", "browser", "manual"):
             raise ValueError("tts_playback must be 'system', 'browser' or 'manual'")
         result["tts_playback"] = playback
+    if "residency" in raw:
+        if raw["residency"] not in ("keep", "stop", "eco", "custom"):
+            raise ValueError("residency must be keep, stop, eco or custom")
+        result["residency"] = raw["residency"]
+    if "exit_actions" in raw:
+        if not isinstance(raw["exit_actions"], dict):
+            raise ValueError("exit_actions must be an object")
+        for role, action in raw["exit_actions"].items():
+            valid = ("keep", "stop", "offload") if role in ("asr", "tts") else ("keep", "stop")
+            if role not in ROLE_ORDER or action not in valid:
+                raise ValueError(f"Invalid exit action for {role}")
+            result["exit_actions"][role] = action
+    if "asr_game_guard" in raw:
+        result["asr_game_guard"] = _as_bool(raw["asr_game_guard"], "asr_game_guard")
     if "auto_launch_modules" in raw:
         result["auto_launch_modules"] = _as_bool(
             raw["auto_launch_modules"], "auto_launch_modules"

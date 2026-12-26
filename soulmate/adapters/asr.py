@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from .base import ASRResult, AdapterError, BaseAdapter, HealthResult, OptionField, _short
 
@@ -76,7 +77,14 @@ class ASRAdapter(BaseAdapter):
 
     @classmethod
     def option_fields(cls) -> list[OptionField]:
-        return _fields("sensevoice")
+        return [*_fields("sensevoice"), OptionField(
+            "backend", "本地推理后端（重启 ASR 生效）", "select", "funasr", choices=[
+                {"value": "funasr", "label": "FunASR · 默认"},
+                {"value": "onnx_cpu", "label": "ONNX · CPU"},
+                {"value": "onnx_cuda", "label": "ONNX · CUDA"},
+                {"value": "onnx_int8", "label": "ONNX · CPU INT8（实验）"},
+            ], help="ONNX 需先在本地导出模型。以远端状态中实际使用的后端为准。",
+        )]
 
     async def transcribe(self, audio: bytes, filename: str, content_type: str) -> ASRResult:
         return await _transcribe(self, audio, filename, content_type)
@@ -94,6 +102,9 @@ class ASRAdapter(BaseAdapter):
                 "version": data.get("version"),
                 "uptime_s": data.get("uptime_s"),
                 "startup_ms": data.get("startup_ms"),
+                "backend": data.get("backend"),
+                "backend_error": data.get("backend_error"),
+                "offload": data.get("offload"),
             }
             return self._health(ready, status, detail, info, started)
         except Exception as exc:
@@ -101,11 +112,26 @@ class ASRAdapter(BaseAdapter):
 
     async def remote_state(self) -> dict[str, Any]:
         health = await self.health()
+        offload = health.info.get("offload")
         return {
-            "capabilities": {},
-            "health": health.as_dict(),
-            "note": "ASR has no remote settings API; request options are configured in SoulMate.",
+            "capabilities": {"offload": isinstance(offload, dict)},
+            "health": health.as_dict(), "offload": offload,
         }
+
+    async def remote_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        action = payload.get("action")
+        if action not in ("offload", "load"):
+            raise ValueError("Unsupported ASR action")
+        if urlsplit(self.base_url).hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise AdapterError("只允许管理本机 ASR 显存")
+        response = await self._request(
+            "POST", f"/api/{action}", headers={"X-SoulMate-Control": "1"}, timeout=30,
+            params={"hold": "true" if payload.get("hold") is True else "false"} if action == "offload" else None,
+        )
+        result = response.json()
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise AdapterError("ASR 未确认显存操作")
+        return result
 
 
 class OpenAIASRAdapter(BaseAdapter):
