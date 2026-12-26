@@ -2035,7 +2035,7 @@ def test_bulk_module_start_and_stop_endpoints(tmp_path, monkeypatch):
         data = started_response.json()
         assert data["ok"] is True
         assert [item["role"] for item in data["results"]] == list(ROLES)
-        assert started == list(ROLES)
+        assert sorted(started) == sorted(ROLES)
 
         stopped_response = client.post("/api/modules/stop-all")
         assert stopped_response.status_code == 200, stopped_response.text
@@ -2092,7 +2092,7 @@ def test_auto_launch_starts_only_missing_local_modules(tmp_path, monkeypatch):
 
     results = asyncio.run(manager.auto_launch_local_modules())
     by_role = {item["role"]: item for item in results}
-    assert checks == [("127.0.0.1", 50020), ("127.0.0.1", 50010)]
+    assert sorted(checks) == [("127.0.0.1", 50010), ("127.0.0.1", 50020)]
     assert launched == ["asr"]
     assert by_role["wake"]["state"] == "already_running"
     assert by_role["wake"]["skipped"] is True
@@ -2102,6 +2102,41 @@ def test_auto_launch_starts_only_missing_local_modules(tmp_path, monkeypatch):
     assert by_role["llm"]["skipped"] is True
     assert by_role["tts"]["skipped"] is True
     assert manager.auto_launch_status() == results
+
+
+def test_speech_modules_launch_in_parallel_and_record_readiness(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    store.update({"modules": {role: {"launch": {"project_path": str(tmp_path)}} for role in ("asr", "tts")}})
+    manager = make_app(store).state.manager
+    both = threading.Barrier(2, timeout=3)
+
+    def launch(role):
+        both.wait()  # A serial launcher would time out here.
+        return {"state": "running", "pid": 42}
+
+    async def probe():
+        return HealthResult(False, "offline")
+
+    async def ready():
+        return HealthResult(True, "ready", info={"startup_ms": {"total": 1234}})
+
+    monkeypatch.setattr(pipeline_module, "_tcp_listening", lambda *_: False)
+    monkeypatch.setattr(manager, "launch_local_module", launch)
+    monkeypatch.setattr(manager.adapter("tts"), "health", probe)
+
+    async def check():
+        results = await manager.auto_launch_local_modules()
+        assert [row["role"] for row in results] == list(ROLES)
+        cold = next(row for row in await manager.module_health() if row["role"] == "tts")
+        assert cold["status"] == "starting" and not cold["ok"] and cold["waiting_ms"] >= 0
+        monkeypatch.setattr(manager.adapter("tts"), "health", ready)
+        hot = next(row for row in await manager.module_health() if row["role"] == "tts")
+        assert hot["launch_ms"] >= 0 and hot["info"]["startup_ms"]["total"] == 1234
+        monkeypatch.setattr(manager.adapter("tts"), "health", probe)
+        offline = next(row for row in await manager.module_health() if row["role"] == "tts")
+        assert offline["status"] == "offline"
+
+    asyncio.run(check())
 
 
 def test_startup_runs_auto_launch_when_enabled(tmp_path, monkeypatch):

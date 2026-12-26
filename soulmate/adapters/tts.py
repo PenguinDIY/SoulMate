@@ -65,6 +65,7 @@ class CosyVoiceAdapter(BaseAdapter):
                     key: data.get(key)
                     for key in (
                         "sample_rate",
+                        "startup_ms",
                         "device",
                         "gpu",
                         "voices",

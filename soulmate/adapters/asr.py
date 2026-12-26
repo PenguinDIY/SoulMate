@@ -93,6 +93,7 @@ class ASRAdapter(BaseAdapter):
                 "device": data.get("device"),
                 "version": data.get("version"),
                 "uptime_s": data.get("uptime_s"),
+                "startup_ms": data.get("startup_ms"),
             }
             return self._health(ready, status, detail, info, started)
         except Exception as exc:

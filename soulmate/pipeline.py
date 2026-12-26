@@ -204,6 +204,7 @@ class PipelineManager:
         self._pcm_buffer_ms = 120
         self._service_stop_emitted = False
         self._auto_launch_results: list[dict[str, Any]] = []
+        self._launch_times: dict[str, tuple[str, float, int | None]] = {}
         self._avatar_startup_wait = _AVATAR_STARTUP_WAIT
         self._avatar_service_wait = _AVATAR_SERVICE_WAIT
         self._avatar_display_wait = _AVATAR_DISPLAY_WAIT
@@ -475,7 +476,20 @@ class PipelineManager:
                     "info": {},
                     "latency_ms": None,
                 }
-            return {**base, **health.as_dict()}
+            result = {**base, **health.as_dict()}
+            attempt = self._launch_times.get(role)
+            if attempt and attempt[0] == cfg["base_url"]:
+                url, started, ready_ms = attempt
+                elapsed = round((time.monotonic() - started) * 1000)
+                if ready_ms is None and health.ok:
+                    ready_ms = elapsed
+                    self._launch_times[role] = (url, started, ready_ms)
+                elif ready_ms is None and health.status == "offline" and elapsed < 120000:
+                    result.update(status="starting", detail="进程已启动，等待服务就绪")
+                result["launch_ms"] = ready_ms
+                if ready_ms is None:
+                    result["waiting_ms"] = elapsed
+            return result
 
         return await asyncio.gather(*(one(role) for role in ROLE_ORDER))
 
@@ -507,7 +521,10 @@ class PipelineManager:
 
     def stop_local_module(self, role: str) -> dict[str, Any]:
         with self._process_operation(role) as module:
-            return self._stop_module_processes(role, module)
+            result = self._stop_module_processes(role, module)
+            if result["ok"]:
+                self._launch_times.pop(role, None)
+            return result
 
     def restart_local_module(self, role: str) -> dict[str, Any]:
         with self._process_operation(role) as module:
@@ -644,176 +661,71 @@ class PipelineManager:
             return await self.open_avatar_display()
         return {}
 
-    async def start_all_local_modules(self) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        for role in ROLE_ORDER:
-            module = self._config["modules"][role]
-            if role == "avatar" and not module.get("enabled"):
-                results.append({"role": role, "ok": False, "skipped": True, "message": "Avatar 已停用"})
-                continue
-            spec = launch_spec(role, str(module.get("kind") or ""))
-            if spec is None:
-                results.append(
-                    {
-                        "role": role,
-                        "ok": False,
-                        "skipped": True,
-                        "message": "当前适配器不支持本地启动",
-                    }
-                )
-                continue
-            try:
-                launched = await asyncio.to_thread(self.launch_local_module, role)
-            except LaunchError as exc:
-                results.append(
-                    {"role": role, "ok": False, "skipped": False, "message": str(exc)}
-                )
-                continue
-            display = await self.display_after_launch(role, launched)
-            running = launched.get("state") == "running"
-            message = (
-                f"已启动 PID {launched.get('pid')}"
-                if running
-                else f"进程启动后立即退出（退出码 {launched.get('exit_code')}）"
-            )
-            results.append(
-                {
-                    "role": role,
-                    "ok": running and display.get("ok", True),
-                    "skipped": False,
-                    "message": message + ("；" + display["message"] if display else ""),
-                    "launch": launched,
-                }
-            )
-        return results
+    async def _launch_batch(self, *, automatic: bool) -> list[dict[str, Any]]:
+        # Heavy services first. In particular never wait for the desktop's
+        # renderer handshake before scheduling model loads. Preserve API order.
+        priority = ("tts", "asr", "wake", "llm", "avatar")
+        reserved: set[int] = set()
 
-    async def auto_launch_local_modules(self) -> list[dict[str, Any]]:
-        """Launch enabled local modules that are not listening yet.
-
-        Called once during SoulMate startup. Port detection is a cheap local TCP
-        probe; a listening port is treated as already running and never spawned
-        twice. Disabled, unsupported, unconfigured or non-local modules are
-        skipped.
-        """
-        if not self._config.get("pipeline", {}).get("auto_launch_modules", True):
-            self._auto_launch_results = []
-            return []
-        results: list[dict[str, Any]] = []
-        for role in ROLE_ORDER:
+        async def launch_one(role: str) -> dict[str, Any]:
             module = self._config["modules"][role]
-            if not module.get("enabled"):
-                results.append(
-                    {
-                        "role": role,
-                        "ok": True,
-                        "skipped": True,
-                        "state": "skipped",
-                        "message": "模块未启用",
-                    }
-                )
-                continue
-            spec = launch_spec(role, str(module.get("kind") or ""))
-            if spec is None:
-                results.append(
-                    {
-                        "role": role,
-                        "ok": True,
-                        "skipped": True,
-                        "state": "skipped",
-                        "message": "当前适配器不支持本地启动",
-                    }
-                )
-                continue
             launch = module.get("launch") or {}
             host = str(launch.get("host") or "127.0.0.1").strip()
-            if host not in _LOCAL_MODULE_HOSTS:
-                results.append(
-                    {
-                        "role": role,
-                        "ok": True,
-                        "skipped": True,
-                        "state": "skipped",
-                        "message": "启动配置不是本机地址，跳过自动启动",
-                    }
-                )
-                continue
+            port = int(launch.get("port") or 0)
+            project = str(launch.get("project_path") or "").strip()
+
+            def skip(reason: str) -> dict[str, Any]:
+                return dict(role=role, ok=automatic, skipped=True, state="skipped", message=reason)
+
+            if not module.get("enabled") and (automatic or role == "avatar"):
+                return skip("模块未启用")
+            if not launch_spec(role, str(module.get("kind") or "")):
+                return skip("当前适配器不支持本地启动")
+            if automatic and host not in _LOCAL_MODULE_HOSTS:
+                return skip("启动配置不是本机地址，跳过自动启动")
+            if automatic and (not project or not Path(project).expanduser().exists()):
+                return skip("未配置本地项目路径")
             try:
-                port = int(launch.get("port") or 0)
-            except (TypeError, ValueError):
-                port = 0
-            if port < 1 or port > 65535:
-                results.append(
-                    {
-                        "role": role,
-                        "ok": False,
-                        "skipped": False,
-                        "state": "failed",
-                        "message": "启动端口配置无效",
-                    }
-                )
-                continue
-            project_path = str(launch.get("project_path") or "").strip()
-            if not project_path or not Path(project_path).expanduser().exists():
-                results.append(
-                    {
-                        "role": role,
-                        "ok": True,
-                        "skipped": True,
-                        "state": "skipped",
-                        "message": "未配置本地项目路径",
-                    }
-                )
-                continue
-            target = _connect_host(host)
-            if await asyncio.to_thread(_tcp_listening, target, port):
-                results.append(
-                    {
-                        "role": role,
-                        "ok": True,
-                        "skipped": True,
-                        "state": "already_running",
-                        "message": f"检测到 {target}:{port} 已在监听，无需启动",
-                    }
-                )
-                continue
-            try:
+                if not 1 <= port <= 65535:
+                    raise LaunchError("启动端口配置无效")
+                if port in reserved:
+                    raise LaunchError(f"多个模块配置了相同的端口 {port}")
+                reserved.add(port)
+                if automatic and await asyncio.to_thread(_tcp_listening, _connect_host(host), port):
+                    return dict(role=role, ok=True, skipped=True, state="already_running",
+                                message=f"检测到 {_connect_host(host)}:{port} 已在监听，无需启动")
+                started = time.monotonic()
                 launched = await asyncio.to_thread(self.launch_local_module, role)
-            except LaunchError as exc:
-                results.append(
-                    {
-                        "role": role,
-                        "ok": False,
-                        "skipped": False,
-                        "state": "failed",
-                        "message": str(exc),
-                    }
-                )
-                continue
+            except (LaunchError, OSError, ValueError) as exc:
+                return dict(role=role, ok=False, skipped=False, state="failed", message=str(exc))
             running = launched.get("state") == "running"
-            results.append(
-                {
-                    "role": role,
-                    "ok": running,
-                    "skipped": False,
-                    "state": "launched" if running else "failed",
-                    "message": (
-                        f"已自动启动 PID {launched.get('pid')}"
-                        if running
-                        else f"进程启动后立即退出（退出码 {launched.get('exit_code')}）"
-                    ),
-                    "launch": launched,
-                }
-            )
-        self._auto_launch_results = results
-        for item in results:
-            if item.get("state") in ("launched", "already_running", "failed"):
-                logger.info(
-                    "Startup auto-launch %s: %s (%s)",
-                    item["role"],
-                    item.get("state"),
-                    item.get("message"),
-                )
-        return results
+            if running:
+                self.track_launch(role, launched, started)
+            display = {} if automatic else await self.display_after_launch(role, launched)
+            message = (f"已启动 PID {launched.get('pid')}" if running else
+                       f"进程启动后立即退出（退出码 {launched.get('exit_code')}）")
+            return dict(role=role, ok=running and display.get("ok", True), skipped=False,
+                        state="launched" if running else "failed", launch=launched,
+                        message=message + ("；" + display["message"] if display else ""))
+
+        rows = await asyncio.gather(*(launch_one(role) for role in priority))
+        by_role = {row["role"]: row for row in rows}
+        return [by_role[role] for role in ROLE_ORDER]
+
+    def track_launch(self, role: str, launch: dict[str, Any], started: float) -> None:
+        if launch.get("state") == "running":
+            self._launch_times[role] = (self._config["modules"][role]["base_url"], started, None)
+
+    async def start_all_local_modules(self) -> list[dict[str, Any]]:
+        return await self._launch_batch(automatic=False)
+
+    async def auto_launch_local_modules(self) -> list[dict[str, Any]]:
+        self._auto_launch_results = []
+        if self._config["pipeline"].get("auto_launch_modules", True):
+            self._auto_launch_results = await self._launch_batch(automatic=True)
+            for item in self._auto_launch_results:
+                logger.info("Startup auto-launch %s: %s (%s)", item["role"], item["state"], item["message"])
+        return self.auto_launch_status()
 
     def auto_launch_status(self) -> list[dict[str, Any]]:
         return copy.deepcopy(self._auto_launch_results)

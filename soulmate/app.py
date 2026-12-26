@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -257,7 +258,9 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     async def launch_local_module(role: str):
         get_adapter(role)
         try:
+            started = time.monotonic()
             launched = await asyncio.to_thread(manager.launch_local_module, role)
+            manager.track_launch(role, launched, started)
         except LaunchError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         display = await manager.display_after_launch(role, launched)
@@ -275,7 +278,9 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     async def restart_local_module(role: str):
         get_adapter(role)
         try:
+            started = time.monotonic()
             result = await asyncio.to_thread(manager.restart_local_module, role)
+            manager.track_launch(role, result["launch"], started)
             display = await manager.display_after_launch(role, result["launch"])
             if display:
                 result["display"] = display

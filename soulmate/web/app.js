@@ -199,7 +199,7 @@
   function healthDot(item) {
     if (!item || item.status === 'disabled') return '';
     if (item.ok) return 'is-ok';
-    return item.status === 'loading' ? 'is-warn' : 'is-err';
+    return ['starting', 'loading'].includes(item.status) ? 'is-warn' : 'is-err';
   }
 
   function healthText(item) {
@@ -248,7 +248,8 @@
     const label = $('#top-status span:last-child');
     if (!dot || !label) return;
     dot.className = 'status-dot ' + (active.length && ok === active.length ? 'is-ok' : (ok > 0 ? 'is-warn' : 'is-err'));
-    label.textContent = !active.length ? '没有启用的模块' : (ok === active.length ? `SoulMate 在线 · ${ok}/${active.length} 模块就绪` : `部分模块离线 · ${ok}/${active.length} 就绪`);
+    const starting = active.some(item => ['starting', 'loading'].includes(item.status));
+    label.textContent = !active.length ? '没有启用的模块' : (ok === active.length ? `SoulMate 在线 · ${ok}/${active.length} 模块就绪` : `${starting ? '模块启动中' : '部分模块离线'} · ${ok}/${active.length} 就绪`);
   }
 
   function updateStudioWatch() {
@@ -434,6 +435,7 @@
             <span class="pipe-name">${ROLE_SHORT[role]}</span><span class="pipe-num">0${i + 1}</span>
           </span>
           <span class="pipe-kind"></span>
+          <span class="pipe-kind startup-time" hidden></span>
           <span class="pipe-foot"><span class="pipe-status"><span class="status-dot"></span><span></span></span><span class="latency"></span></span>
         </button>`).join('');
     }
@@ -447,6 +449,16 @@
       $('.pipe-kind', button).textContent = [label, adapter].filter(Boolean).join(' · ') || kind || '—';
       $('.status-dot', button).className = 'status-dot ' + healthDot(item);
       $('.pipe-status span:last-child', button).textContent = healthText(item);
+      const timing = $('.startup-time', button);
+      const stages = item?.info?.startup_ms;
+      const seconds = ms => (ms / 1000).toFixed(1) + ' 秒';
+      const measured = Number.isFinite(stages?.total) ? stages.total : null;
+      timing.textContent = item?.ok && measured !== null ? `初始化 ${seconds(measured)}` :
+        item?.ok && Number.isFinite(item.launch_ms) ? `检测就绪 ${seconds(item.launch_ms)}` :
+        ['starting', 'loading'].includes(item?.status) && Number.isFinite(item.waiting_ms) ? `已等待 ${seconds(item.waiting_ms)}` : '';
+      timing.hidden = !timing.textContent;
+      timing.title = Object.entries(stages || {}).filter(([, ms]) => Number.isFinite(ms))
+        .map(([key, ms]) => `${key}: ${Math.round(ms)} ms`).join(' · ');
       $('.latency', button).textContent = item?.latency_ms == null ? '—' : `${Math.round(item.latency_ms)} ms`;
     }
   }
