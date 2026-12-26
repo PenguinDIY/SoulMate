@@ -48,7 +48,7 @@ class AnimusAdapter(BaseAdapter):
     kind = "animus"
     label = "Animus / PenguinDIY"
     description = "Animus kernel HTTP API with SSE streaming, personas and long-term memory."
-    default_base_url = "http://127.0.0.1:7788"
+    default_base_url = "http://127.0.0.1:50040"
     supports_remote = True
     supports_avatar_control = True
 

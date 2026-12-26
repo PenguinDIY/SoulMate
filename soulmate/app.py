@@ -130,7 +130,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             "config": store.public_config(),
             "server": {
                 "host": os.getenv("SOULMATE_HOST", "127.0.0.1"),
-                "port": _env_int("SOULMATE_PORT", 8787),
+                "port": _env_int("SOULMATE_PORT", 50050),
                 "version": __version__,
             },
             "auth_required": bool(token),

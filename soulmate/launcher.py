@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-DEFAULT_PORTS = {"wake": 50020, "asr": 50010, "llm": 7788, "tts": 50000, "avatar": 50030}
+DEFAULT_PORTS = {"wake": 50020, "asr": 50010, "llm": 50040, "tts": 50000, "avatar": 50030}
 DEFAULT_HOST = "127.0.0.1"
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
 
@@ -93,7 +93,7 @@ def default_launch(role: str, base_url: str | None = None) -> dict[str, Any]:
     return {
         "project_path": "",
         "host": host or DEFAULT_HOST,
-        "port": int(port or DEFAULT_PORTS.get(role, 8787)),
+        "port": int(port or DEFAULT_PORTS.get(role, 50050)),
         "runtime_path": "",
     }
 

@@ -21,7 +21,7 @@ CONFIG_VERSION = 1
 DEFAULT_URLS = {
     "wake": ("SOULMATE_KWS_URL", "http://127.0.0.1:50020"),
     "asr": ("SOULMATE_ASR_URL", "http://127.0.0.1:50010"),
-    "llm": ("SOULMATE_LLM_URL", "http://127.0.0.1:7788"),
+    "llm": ("SOULMATE_LLM_URL", "http://127.0.0.1:50040"),
     "tts": ("SOULMATE_TTS_URL", "http://127.0.0.1:50000"),
     "avatar": ("SOULMATE_AVATAR_URL", "http://127.0.0.1:50030"),
 }

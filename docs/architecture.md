@@ -6,10 +6,10 @@ SoulMate 是五个独立服务之间的**编排层**：KWS、ASR、Animus、Cosy
 
 | 组件 | 默认地址 | 职责 |
 | --- | --- | --- |
-| SoulMate（FastAPI/Uvicorn） | `http://127.0.0.1:8787` | 管理面板、REST API、适配器与配置、运行队列、KWS 监听器、JSON/音频存储 |
+| SoulMate（FastAPI/Uvicorn） | `http://127.0.0.1:50050` | 管理面板、REST API、适配器与配置、运行队列、KWS 监听器、JSON/音频存储 |
 | KWS | `http://127.0.0.1:50020` | 唤醒词、声纹注册与校验、保存录音、事件日志 `/api/events`、录音 `/api/recordings/{id}/audio` |
 | ASR | `http://127.0.0.1:50010` | 本地语音转写，兼容 OpenAI 转写端点 |
-| Animus | `http://127.0.0.1:7788` | 流式对话、Provider/模型、人格、会话与长期记忆 |
+| Animus | `http://127.0.0.1:50040` | 流式对话、Provider/模型、人格、会话与长期记忆 |
 | CosyVoice | `http://127.0.0.1:50000` | 已保存音色的流式 PCM / WAV 合成，音色列表 `/api/voices` |
 | Avatar | `http://127.0.0.1:50030` | 浏览器 Live2D 渲染页与 HTTP + SSE 控制内核；入场/离场动画、语音口型、表情与动作 |
 
@@ -192,7 +192,7 @@ class PiperTTSAdapter(BaseAdapter):
     kind = "piper"
     label = "Piper HTTP TTS"
     description = "Local Piper synthesis service returning WAV."
-    default_base_url = "http://127.0.0.1:50050"
+    default_base_url = "http://127.0.0.1:50060"
 
     @classmethod
     def option_fields(cls):

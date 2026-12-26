@@ -4,9 +4,9 @@ SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒�
 
 ## 一眼看懂
 
-- 面板与 API：`http://127.0.0.1:8787`，用 `python -m soulmate` 启动
+- 面板与 API：`http://127.0.0.1:50050`，用 `python -m soulmate` 启动
 - 五个角色：唤醒 `wake` → 转写 `asr` → 对话 `llm` → 合成 `tts` → 形象 `avatar`（可选，在网页或桌面展示）
-- 五个默认端口：KWS `50020`、ASR `50010`、Animus `7788`、CosyVoice `50000`、Avatar `50030`
+- 五个默认端口：KWS `50020`、ASR `50010`、Animus `50040`、CosyVoice `50000`、Avatar `50030`
 - 五个服务是独立项目，不在本仓库内；SoulMate 不加载它们的模型
 - 虚拟形象：Avatar 是一个浏览器 Live2D 内核；启用后由 SoulMate 驱动探出头/进入、语音、表情与动作、告别/离场，渲染页在 Avatar 自己的网页或桌面悬浮窗中显示（不在 SoulMate 面板内嵌）
 - 本地数据默认写入 `./data`；`data/config.json` 保存模块配置、唤醒词词表、条件语句和密钥
@@ -17,7 +17,7 @@ SoulMate 是一个**本地优先的模块化灵魂伴侣**。它不实现唤醒�
 麦克风 → KWS（50020：唤醒词、声纹校验、录音）
        → ASR（50010：录音转写）
        → [剥离开头唤醒词]
-       → Animus（7788：对话、人格、长期记忆，SSE）
+       → Animus（50040：对话、人格、长期记忆，SSE）
        → [清理 Markdown/表情（可选）]
        → CosyVoice（50000：已保存音色流式 PCM / WAV 合成）
        → 回复文本 + 音频（默认由主机系统扬声器播放；启用 Avatar 且独立渲染页就绪时，也由虚拟形象播放并表演）
@@ -35,7 +35,7 @@ KWS 监听器会自动拿到通过校验的录音；面板也可以上传音频�
 | --- | --- | --- | --- | --- |
 | `wake` | `kws`（KWS） | `http://127.0.0.1:50020` | `manual` | KWS 唤醒、声纹、录音；`manual` 只用面板输入，不监听 |
 | `asr` | `asr`（ASR） | `http://127.0.0.1:50010` | `openai_asr` | 本地 ASR 用 `/v1/audio/transcriptions`；OpenAI 类型基地址需含 `/v1` |
-| `llm` | `animus`（Animus） | `http://127.0.0.1:7788` | `openai_llm` | Animus 支持 SSE、人格与长期记忆；OpenAI 类型用 `/chat/completions` |
+| `llm` | `animus`（Animus） | `http://127.0.0.1:50040` | `openai_llm` | Animus 支持 SSE、人格与长期记忆；OpenAI 类型用 `/chat/completions` |
 | `tts` | `cosyvoice`（CosyVoice） | `http://127.0.0.1:50000` | `openai_tts` | CosyVoice 需要已保存音色；OpenAI 类型用 `/audio/speech` |
 | `avatar` | `avatar`（Avatar） | `http://127.0.0.1:50030` | — | 浏览器 Live2D 虚拟形象：启动探出/进入、退出告别/离场、语音/表情/动作控制 |
 
@@ -78,7 +78,7 @@ python -m pip install -r requirements.txt
 | --- | --- | --- |
 | KWS | `50020` | `http://127.0.0.1:50020/health` |
 | ASR | `50010` | `http://127.0.0.1:50010/health` |
-| Animus | `7788` | `http://127.0.0.1:7788/api/health` |
+| Animus | `50040` | `http://127.0.0.1:50040/api/health` |
 | CosyVoice | `50000` | `http://127.0.0.1:50000/api/health` |
 | Avatar | `50030` | `http://127.0.0.1:50030/api/health` |
 
@@ -88,7 +88,7 @@ python -m pip install -r requirements.txt
 python -m soulmate
 ```
 
-打开 `http://127.0.0.1:8787`。参数：`--host`（默认 `.env` 的 `127.0.0.1`）、`--port`（默认 `8787`）、`--open`（自动打开面板；Avatar 模块已启用时按偏好打开 Avatar 显示端）、`--version`。看到 `SoulMate 0.1.0 -> http://127.0.0.1:8787` 即启动成功。
+打开 `http://127.0.0.1:50050`。参数：`--host`（默认 `.env` 的 `127.0.0.1`）、`--port`（默认 `50050`）、`--open`（自动打开面板；Avatar 模块已启用时按偏好打开 Avatar 显示端）、`--version`。看到 `SoulMate 0.1.0 -> http://127.0.0.1:50050` 即启动成功。
 
 也可以使用辅助脚本（脚本会自动使用 `.venv`，找不到时回退到系统 `python`）：
 
@@ -102,7 +102,7 @@ python -m soulmate
 PowerShell / Linux 脚本：
 
 ```powershell
-.\scripts\start.ps1                 # 使用默认 127.0.0.1:8787
+.\scripts\start.ps1                 # 使用默认 127.0.0.1:50050
 .\scripts\start.ps1 -Port 8788 -Open
 ```
 
@@ -126,12 +126,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `SOULMATE_HOST` | `127.0.0.1` | 默认监听地址；`--host` 优先 |
-| `SOULMATE_PORT` | `8787` | 默认监听端口；`--port` 优先 |
+| `SOULMATE_PORT` | `50050` | 默认监听端口；`--port` 优先 |
 | `SOULMATE_DATA_DIR` | `./data` | 配置、运行记录和音频根目录；相对路径按进程启动目录解析 |
 | `SOULMATE_ACCESS_TOKEN` | 空 | 设置后启用 API 访问令牌；修改后需重启 |
 | `SOULMATE_KWS_URL` | `http://127.0.0.1:50020` | 首次生成配置时的 KWS 地址 |
 | `SOULMATE_ASR_URL` | `http://127.0.0.1:50010` | 首次生成配置时的 ASR 地址 |
-| `SOULMATE_LLM_URL` | `http://127.0.0.1:7788` | 首次生成配置时的 Animus 地址 |
+| `SOULMATE_LLM_URL` | `http://127.0.0.1:50040` | 首次生成配置时的 Animus 地址 |
 | `SOULMATE_TTS_URL` | `http://127.0.0.1:50000` | 首次生成配置时的 CosyVoice 地址 |
 | `SOULMATE_AVATAR_URL` | `http://127.0.0.1:50030` | 首次生成配置时的 Avatar 地址 |
 
@@ -371,7 +371,7 @@ data/
 | 模块 loading/offline | 各服务健康地址、模型是否加载、`base_url` | 等模型加载完；核对下游日志和端口；SoulMate 本身无需重启 |
 | 启动/退出时没有虚拟形象 | `avatar` 模块是否启用、Avatar `/api/health` 是否在线、Avatar 网页或桌面端是否已就绪；是否配置了启用的“启动服务”“退出服务”语句 | 先启动本地 Avatar 模块；用 `start.bat` / `--open` 启动 SoulMate（会按偏好打开显示端），或在浏览器单独打开 Avatar 页面；配置对应条件语句；查看 `data/logs/avatar.log` 与运行记录里的 `avatar_error` |
 | Avatar 不显示动作 | `avatar.config.json` 的 `actions` 与 `GET /api/modules/avatar/remote` 的动作列表 | 模型不支持的动作会被忽略；在 Avatar 配置里补动作后重启 Avatar 模块，SoulMate 会重新读取能力 |
-| 改端口/地址不生效或冲突 | 是否改的是面板 `base_url`；8787 或下游端口是否被占用 | `.env` 五个 URL 只作首次配置；换 SoulMate 端口用 `--port`，换下游地址在面板改 |
+| 改端口/地址不生效或冲突 | 是否改的是面板 `base_url`；50050 或下游端口是否被占用 | `.env` 五个 URL 只作首次配置；换 SoulMate 端口用 `--port`，换下游地址在面板改 |
 | 401 或保存失败 | 令牌是否正确保存；返回的错误；是否有运行在进行 | 用侧栏“访问令牌”重输，改 `.env` 后重启；400 多为地址/数值校验，保存需等待当前运行的串行锁 |
 
 ## 许可与致谢

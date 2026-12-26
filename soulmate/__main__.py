@@ -34,7 +34,7 @@ def main() -> None:
         prog="soulmate", description="SoulMate modular soulmate"
     )
     parser.add_argument("--host", default=os.getenv("SOULMATE_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.getenv("SOULMATE_PORT", "8787")))
+    parser.add_argument("--port", type=int, default=int(os.getenv("SOULMATE_PORT", "50050")))
     parser.add_argument(
         "--open",
         action="store_true",
