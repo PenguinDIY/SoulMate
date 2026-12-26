@@ -1345,6 +1345,71 @@ def test_announcements_fall_back_to_browser_when_local_playback_fails(
         assert tts.texts == ["欢迎回来"]
 
 
+@pytest.mark.parametrize("mode", ["desktop", "web"])
+@pytest.mark.parametrize("multiline", [False, True])
+def test_startup_parks_avatar_until_first_audio(tmp_path, monkeypatch, mode, multiline):
+    store = make_store(tmp_path)
+    store.update({"modules": {"avatar": {"display_mode": mode}}, "event_phrases": [
+        {"event": "service_start", "text": "欢迎回来！" + ("\n今天好吗？" if multiline else "")},
+    ]})
+    rendering, release = threading.Event(), threading.Event()
+    order, opened = [], []
+
+    class Display(FakeAvatar):
+        async def select_display(self, selected, info, *, standby=False):
+            assert selected == mode and standby
+            order.append("standby")
+            return {"web_ready": 0, "desktop_ready": selected == "desktop"}
+
+        async def command(self, payload, **kwargs):
+            order.append(payload["type"])
+            return await super().command(payload, **kwargs)
+
+    class GatedTTS(FakeTTS):
+        async def synth(self, text, **kwargs):
+            rendering.set()
+            assert await asyncio.to_thread(release.wait, 3)
+            order.append("audio")
+            return await super().synth(text, **kwargs)
+
+    monkeypatch.setattr(pipeline_module.webbrowser, "open_new_tab", lambda url: opened.append(url) or True)
+    avatar = Display(ready=True)
+    app = make_app(store, {"tts": GatedTTS(), "avatar": avatar})
+    app.state.manager.avatar_display_expected = True
+    with TestClient(app) as client:
+        try:
+            assert rendering.wait(2)
+            assert order == ["standby"] and not avatar.commands
+            assert opened == (["http://127.0.0.1:50030/?standby=1"] if mode == "web" else [])
+        finally:
+            release.set()
+        deadline = time.monotonic() + 2
+        while order.count("speak") < 1 + multiline and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert order[:3] == ["standby", "audio", "enter"]
+        assert order.count("enter") == 1 and order.count("speak") == 1 + multiline
+        assert client.get("/api/announcements").json()["events"] == []
+
+
+def test_startup_synthesis_failure_releases_parked_avatar(tmp_path, monkeypatch):
+    store = make_store(tmp_path, pipeline={"tts_playback": "browser"})
+    store.update({"modules": {"avatar": {"display_mode": "desktop"}},
+                  "event_phrases": [{"event": "service_start", "text": "欢迎回来"}]})
+    avatar = FakeAvatar(ready=True)
+
+    async def select(mode, info, *, standby=False):
+        assert standby
+        return {"desktop_ready": True}
+
+    monkeypatch.setattr(avatar, "select_display", select, raising=False)
+    monkeypatch.setattr(pipeline_module, "_ANNOUNCEMENT_MAX_ATTEMPTS", 1)
+    app = make_app(store, {"tts": FakeTTS(error=AdapterError("bad voice")), "avatar": avatar})
+    app.state.manager.avatar_display_expected = True
+    with TestClient(app) as client:
+        assert "bad voice" in wait_for_announcement(client)["error"]
+        assert [cmd["type"] for cmd in avatar.commands] == ["enter"]
+
+
 def test_avatar_service_start_and_stop_route_through_avatar(tmp_path, monkeypatch):
     store = make_store(tmp_path)
     store.update(
@@ -1374,7 +1439,7 @@ def test_avatar_service_start_and_stop_route_through_avatar(tmp_path, monkeypatc
         commands = [command.get("type") for command in avatar.commands]
         assert commands[:2] == ["enter", "speak"], avatar.commands
         enter = avatar.commands[0]
-        assert enter["force"] is True and enter["type"] == "enter"
+        assert enter["force"] is False and enter["type"] == "enter"
         speak = avatar.commands[1]
         assert speak["text"] == "欢迎回来"
         assert speak["muted"] is True
@@ -1443,7 +1508,7 @@ def test_avatar_startup_waits_for_auto_opened_display(tmp_path, monkeypatch):
             time.sleep(0.02)
         commands = [command.get("type") for command in avatar.commands]
         assert commands[:2] == ["enter", "speak"], avatar.commands
-        assert avatar.commands[0]["force"] is True
+        assert avatar.commands[0]["force"] is False
         assert avatar.commands[1]["text"] == "欢迎回来"
         assert avatar.commands[1]["muted"] is True
         assert client.get("/api/announcements").json()["events"] == []

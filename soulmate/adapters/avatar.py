@@ -49,7 +49,7 @@ class AvatarAdapter(BaseAdapter):
         except Exception as exc:  # noqa: BLE001 - health checks must never raise
             return self._health(False, "offline", _short(str(exc)), {}, started)
 
-    async def select_display(self, mode: str, info: dict[str, Any]) -> dict[str, Any]:
+    async def select_display(self, mode: str, info: dict[str, Any], *, standby: bool = False) -> dict[str, Any]:
         """Only a loopback service may be asked to control the desktop."""
         host = urlsplit(self.base_url).hostname
         try:
@@ -58,9 +58,11 @@ class AvatarAdapter(BaseAdapter):
             local = host == "localhost"
         if mode == "web" and info.get("display_mode", "web") == "web":
             # Legacy and remote services can be viewed without a control API.
-            if not local or "display_mode" not in info or not info.get("web_ready") or info.get("visible") is not False:
+            if not local or "display_mode" not in info:
                 return info
-        if (mode == "desktop" and local and info.get("display_mode") == "desktop"
+            if not standby and (not info.get("web_ready") or info.get("visible") is not False):
+                return info
+        if (not standby and mode == "desktop" and local and info.get("display_mode") == "desktop"
                 and info.get("desktop_ready") is True and info.get("visible") is not False):
             return info
         if not local:
@@ -68,7 +70,8 @@ class AvatarAdapter(BaseAdapter):
         if "display_mode" not in info:
             raise AdapterError("此版本 Avatar 不支持桌面模式，请升级 Avatar")
         response = await self._request(
-            "POST", "/api/display", headers={"X-Avatar-Control": "1"}, json={"mode": mode}, timeout=20.0,
+            "POST", "/api/display", headers={"X-Avatar-Control": "1"},
+            json={"mode": mode, "standby": standby}, timeout=20.0,
         )
         try:
             result = response.json()

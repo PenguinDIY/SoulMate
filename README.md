@@ -193,7 +193,7 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 - **切换显示模式**：进入「模块管理 → Avatar → 形象显示模式」，点击 **Web 网页**（默认）或 **桌面悬浮窗**，再点已选模式可重新打开。使用已保存的服务地址和启用状态，不会提交表单草稿。在线切换成功后保存 `modules.avatar.display_mode`；离线或停用只保存偏好。播报中冲突、桌面未就绪等失败会显示原因，保留原偏好。上方徽章表示实际显示端，勾选表示偏好。
 - **桌面准备**：使用新版 Avatar、本机回环地址（例如 `http://127.0.0.1:50030`）和 Node.js 22.12+，在 **Avatar 仓库**依次执行 `pnpm install`、`pnpm desktop:install`。仍按原方式启动 Node 服务，由 Avatar 启停 Electron。切到桌面时网页形象隐藏，切回 Web 时复用已就绪网页；无就绪页时才在运行 SoulMate 的主机上请求浏览器打开。旧版及远程服务可继续用 Web。
 - **启动规则**：`--open`、模块启动、重启、一键启动成功后，已启用的 Avatar 按保存模式打开。无 `--open` 时启动 SoulMate 仍可自动拉起 Node 服务，但不会主动打开显示端。没有就绪端时语音按原策略回退。显示模式不改变语音输出偏好。
-- **启动条件语句**：启用 Avatar 口型同步与动作、显示页就绪时，首段合成后先 `enter` 再 `speak`，系统模式下 Avatar 静音，浏览器模式由 Avatar 发声。
+- **启动条件语句**：配置欢迎语并启用 Avatar 口型同步与动作时，`--open` 启动的桌面或 Web 形象先在屏幕外加载待命。首段合成后下发 `enter`，入场完成再 `speak`；已在场时不重复入场。没有欢迎语时照常显示，合成最终失败时解除待命。系统模式下 Avatar 静音，浏览器模式由 Avatar 发声。
 - **退出条件语句**：同样开启同步与动作时，最后一段通过 `leave` 告别离场。关闭动作则只用 `speak` 同步口型，关闭同步或使用手动模式则不发送形象指令。
 - **对话驱动的表演**：`POST /api/chat` 携带 `avatar.timeline: true`、可用 `actions` 和 `voices`。Animus 校验后返回 `done.avatar.segments`，每段必须有 `text`，可选 `voice`、`speed`（0.5–2.0）和 `actions`（每段最多 4 个，限已声明的表情和动作）。整轮 1–32 段。例如：
 

@@ -568,12 +568,20 @@ class PipelineManager:
     def schedule_avatar_display(self) -> None:
         if not self.avatar_display_expected:
             return
-        task = asyncio.create_task(self.open_avatar_display(), name="avatar-display")
+        pipeline = self._config["pipeline"]
+        standby = (
+            pipeline["tts_avatar"] and pipeline["tts_actions"] and pipeline["tts_playback"] != "manual"
+            and self._config["modules"]["tts"]["enabled"]
+            and any(rule.get("enabled") and rule.get("event") == "service_start"
+                    for rule in self._config.get("event_phrases", []))
+        )
+        display = self.open_avatar_display(standby=True) if standby else self.open_avatar_display()
+        task = asyncio.create_task(display, name="avatar-display")
         self._display_startup = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def open_avatar_display(self, mode: str | None = None) -> dict[str, Any]:
+    async def open_avatar_display(self, mode: str | None = None, *, standby: bool = False) -> dict[str, Any]:
         """Manual requests save preferences; launch requests wait for Node without blocking edits."""
         manual = mode is not None
         deadline = time.monotonic() + (0 if manual else 20)
@@ -589,9 +597,11 @@ class PipelineManager:
                     with self._process_operation("avatar"):
                         health = await adapter.health() if url else None
                         if health and health.ok:
-                            info = await adapter.select_display(selected, health.info)
+                            info = await adapter.select_display(selected, health.info, standby=standby)
+                            if standby and selected == "web":
+                                url += "?standby=1"
                             message = await self._show_avatar(selected, url, info)
-                            result = {"ok": True, "applied": True, "message": message}
+                            result = {"ok": True, "applied": True, "message": message, "standby": standby}
                         elif not url or manual:
                             reason = "模块已停用" if not url else f"服务不可用：{health.detail}"
                             result = {"ok": True, "applied": False, "message": f"{reason}。仅保存偏好，启用并启动时生效。"}
@@ -1063,9 +1073,11 @@ class PipelineManager:
         return {"actions": actions, "voices": await self._tts_voice_choices()}
 
     async def _enter_for_announcement(self) -> bool:
+        # An existing visible renderer must not jump offscreen to replay entry.
+        self.avatar_display_status.pop("standby", None)
         try:
             result = await self._adapters["avatar"].command(
-                {"type": "enter", "force": True}, wait=True,
+                {"type": "enter", "force": False}, wait=True,
                 timeout=max(1.0, self._avatar_startup_wait),
             )
             return bool(isinstance(result, dict) and result.get("ok") and result.get("status") == "completed")
@@ -1183,6 +1195,22 @@ class PipelineManager:
                 raise AdapterError(f"CosyVoice 启动失败：{launch.get('message') or '请检查启动日志'}")
             await asyncio.sleep(min(_STARTUP_TTS_POLL, max(0.0, deadline - time.monotonic())))
 
+    async def _release_startup_standby(self) -> None:
+        """A failed greeting must not leave a preloaded display permanently hidden."""
+        if not self._display_startup or self._shutdown or self._service_stop_emitted:
+            return
+        result = await asyncio.shield(self._display_startup)
+        if (not result or not result.get("standby") or result is not self.avatar_display_status
+                or self._shutdown or self._service_stop_emitted):
+            return
+        # The Web renderer may still be loading. Let the kernel deliver once
+        # ready, but never leave an unlimited enter queued for another session.
+        result.pop("standby", None)
+        try:
+            await self._adapters["avatar"].command({"type": "enter", "ttl_ms": 15000}, wait=False)
+        except Exception as exc:
+            logger.warning("Could not release Avatar standby: %s", _error_text(exc))
+
     async def _output_announcement(
         self, record: dict[str, Any], *, prepared: list[bytes] | None = None, retry_window: float = 20.0,
     ) -> None:
@@ -1194,6 +1222,7 @@ class PipelineManager:
                 if not self._shutdown and not self._service_stop_emitted:
                     record.update(status="failed", error=str(exc), delivered=False)
                     logger.warning("Startup announcement: %s", exc)
+                    await self._release_startup_standby()
                 return
             # Display initialization runs in parallel with the TTS readiness probes.
             pipeline = self._config["pipeline"]
@@ -1215,9 +1244,13 @@ class PipelineManager:
                         or attempt + 1 >= _ANNOUNCEMENT_MAX_ATTEMPTS or time.monotonic() + delay >= deadline):
                     record.update(status="failed", error=_error_text(exc), delivered=False)
                     logger.warning("Announcement %s failed: %s", record["event"], record["error"])
+                    if startup:
+                        await self._release_startup_standby()
                     return
                 await asyncio.sleep(delay)
 
+        if startup:
+            await self._release_startup_standby()
         output = record["audio_output"]
         record.update(output=output, error=record.get("playback_error") or record.get("avatar_error"))
         if output == "manual":
