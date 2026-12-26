@@ -23,7 +23,7 @@
   const state = {
     view: 'overview', config: null, adapters: null, server: null, status: null,
     runs: [], runsSummary: null, selectedRole: 'wake', drafts: {}, remote: {},
-    remoteErrors: {}, moduleLaunch: {}, moduleLaunchErrors: {}, activeRun: null, activeTimer: null, seenKws: new Set(),
+    remoteErrors: {}, moduleLaunch: {}, moduleLaunchErrors: {}, moduleBusy: {}, bulkBusy: false, activeRun: null, activeTimer: null, seenKws: new Set(),
     seenRuns: new Set(), autoplayed: new Set(), mic: null, micTimer: null,
     recording: false, micStart: 0, runsSignature: '', loaded: false, autoPlay: false,
     offloadBusy: false,
@@ -264,6 +264,12 @@
       if (!dot) return;
       dot.className = 'status-dot ' + healthDot(healthFor(tab.dataset.moduleTab));
     });
+    const badge = $('#module-form-wrap .module-head .badge');
+    if (badge) {
+      const health = healthFor(state.selectedRole);
+      badge.className = `badge ${health?.ok ? 'ok' : 'muted'}`;
+      badge.textContent = healthText(health);
+    }
   }
 
   async function boot() {
@@ -567,7 +573,7 @@ function renderModuleTabs() {
           <div class="module-actions">
             <button class="btn btn-ghost" type="button" id="wake-sync-btn" ${draft.kind === 'kws' ? '' : 'disabled'}>同步并重启 KWS</button>
             <span class="spacer"></span>
-            <span class="hint">请先在“本地项目启动”中填写 KWS 项目路径</span>
+            <span class="hint">请先在“本地服务管理”中填写 KWS 项目路径</span>
           </div>
           <div class="process-status" id="wake-sync-result"></div>
         </div>` : '';
@@ -615,8 +621,8 @@ function renderModuleTabs() {
     $('#module-form-wrap').innerHTML = html;
     $('#launch-panel').innerHTML = `
       <div class="launch-head">
-        <div><span class="eyebrow">LOCAL LAUNCH</span><h3>本地项目启动</h3></div>
-        <span class="tiny-badge">${launchable ? '可从此处启动项目' : '当前适配器不支持'}</span>
+        <div><span class="eyebrow">LOCAL SERVICE</span><h3>本地服务管理</h3></div>
+        <span class="tiny-badge">${launchable ? '本地进程' : '当前适配器不支持'}</span>
       </div>
       <div class="form-grid">
         <div class="field is-full">
@@ -639,12 +645,12 @@ function renderModuleTabs() {
         </div>
       </div>
       ${launchNote}
-      <div class="module-actions">
-        <button class="btn btn-primary" type="button" id="module-start-btn" ${launchable ? '' : 'disabled'}>启动本地模块</button>
-        <span class="spacer"></span>
-        <span class="hint">启动参数随模块配置一起保存</span>
+      <div class="module-actions service-controls">
+        <button class="btn btn-primary" type="button" id="module-start-btn" data-service="launch"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16l14-8Z"/></svg><span>启动</span></button>
+        <button class="btn btn-ghost" type="button" id="module-restart-btn" data-service="restart"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg><span>重启</span></button>
+        <button class="btn btn-danger" type="button" id="module-stop-btn" data-service="stop"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg><span>关闭</span></button>
       </div>
-      <div class="process-status" id="module-launch-result"></div>`;
+      <div class="process-status" id="module-launch-result" role="status"></div>`;
     renderModuleLaunch();
   }
 
@@ -939,24 +945,41 @@ function renderModuleTabs() {
       </form>`;
   }
 
+  const serviceLabels = { launch: '启动', restart: '重启', stop: '关闭' };
+
   function renderModuleLaunch() {
     const role = state.selectedRole;
     const box = $('#module-launch-result');
     if (!box) return;
+    const saved = state.config.modules[role];
     const draft = state.drafts[role];
-    const meta = draft ? kindMeta(role, draft.kind) : null;
-    const info = meta && meta.launch ? meta.launch : null;
-    const supported = !!(info && info.supported);
-    const startBtn = $('#module-start-btn');
-    if (startBtn) startBtn.disabled = !supported;
+    const supported = kindMeta(role, draft.kind)?.launch?.supported;
+    const busy = state.moduleBusy[role];
+    const bulkDisabled = state.bulkBusy || Object.keys(state.moduleBusy).length > 0;
+    $('#start-all-modules-btn').disabled = bulkDisabled;
+    $('#stop-all-modules-btn').disabled = bulkDisabled;
+    for (const button of $$('[data-service]')) {
+      const action = button.dataset.service;
+      button.disabled = !supported || !!busy || state.bulkBusy || (action !== 'launch' && draft.kind !== saved.kind);
+      $('span', button).textContent = serviceLabels[action] + (action === busy ? '中…' : '');
+    }
     if (!supported) {
-      box.innerHTML = '<div class="launch-note">当前适配器不支持从 SoulMate 启动本地项目。</div>';
+      box.innerHTML = '<div class="launch-note">当前适配器不支持本地服务管理。</div>';
       return;
     }
-    const result = state.moduleLaunch ? state.moduleLaunch[role] : null;
-    const error = state.moduleLaunchErrors ? state.moduleLaunchErrors[role] : '';
-    if (!result) {
-      box.innerHTML = `<div class="launch-note">${esc(error || '尚未从 SoulMate 启动过该模块。启动后进程独立运行，SoulMate 只负责拉起。')}</div>`;
+    const result = state.moduleLaunch[role];
+    const error = state.moduleLaunchErrors[role];
+    const hint = draft.kind !== saved.kind ? '请先保存适配器更改，再重启或关闭。' :
+      `启动会先保存配置；重启和关闭使用已保存的端口 ${saved.launch.port}。`;
+    box.innerHTML = `<div class="launch-note">${esc(hint)}</div>`;
+    if (busy) return;
+    if (error) {
+      box.insertAdjacentHTML('beforeend', `<div class="error-banner">${esc(error)}</div>`);
+      return;
+    }
+    if (!result) return;
+    if (result.message) {
+      box.insertAdjacentHTML('beforeend', `<div class="launch-note">${esc(result.message)}</div>`);
       return;
     }
     const running = result.state === 'running';
@@ -965,43 +988,49 @@ function renderModuleTabs() {
     if (result.exit_code != null) bits.push('退出码 ' + result.exit_code);
     if (result.started_at) bits.push('启动于 ' + formatTime(result.started_at));
     const logs = (result.log || []).slice(-20);
-    const badgeClass = running ? 'ok' : 'err';
-    box.innerHTML = `<div class="process-head"><span class="badge ${badgeClass}">${running ? '已拉起' : '已退出'}</span><span class="process-meta">${esc(bits.join(' · '))}</span></div>${error ? `<div class="error-banner">${esc(error)}</div>` : ''}<div class="launch-note">独立进程，SoulMate 只负责拉起，不跟踪也不主动停止。日志：<code>${esc(result.log_path || '')}</code></div>${logs.length ? `<pre class="process-log">${esc(logs.join('\n'))}</pre>` : ''}`;
+    box.insertAdjacentHTML('beforeend', `<div class="process-head"><span class="badge ${running ? 'ok' : 'err'}">${running ? '已拉起' : '已退出'}</span><span class="process-meta">${esc(bits.join(' · '))}</span></div><div class="launch-note">日志：<code>${esc(result.log_path || '')}</code></div>${logs.length ? `<pre class="process-log">${esc(logs.join('\n'))}</pre>` : ''}`);
   }
 
-  async function launchModule() {
+  async function controlModule(action) {
     const role = state.selectedRole;
-    if (!(await saveModule(true))) return;
-    const draft = state.drafts[role];
-    const meta = draft ? kindMeta(role, draft.kind) : null;
-    if (!(meta && meta.launch && meta.launch.supported)) {
-      state.moduleLaunchErrors[role] = '当前适配器不支持从 SoulMate 启动本地项目';
-      renderModuleLaunch();
-      return;
+    if (state.moduleBusy[role] || state.bulkBusy) return;
+    const label = serviceLabels[action];
+    const name = ROLE_SHORT[role];
+    const saved = state.config.modules[role].launch;
+    if (action !== 'launch') {
+      const note = action === 'restart' ? '将按已保存的配置启动，未运行时直接启动。' : '不会修改模块配置。';
+      if (!window.confirm(`确定${label}本地 ${name}（${saved.host}:${saved.port}）？\n可能中断当前任务。${note}`)) return;
     }
-    const button = $('#module-start-btn');
-    if (button) { button.disabled = true; button.textContent = '启动中…'; }
+    state.moduleBusy[role] = action;
+    renderModuleLaunch();
     try {
-      const data = await request(`/api/modules/${role}/launch`, { method: 'POST' });
-      state.moduleLaunch[role] = data.launch;
+      if (action === 'launch' && !(await saveModule(true))) return;
+      const data = await request(`/api/modules/${role}/${action}`, { method: 'POST' });
+      state.moduleLaunch[role] = data.launch || data;
       state.moduleLaunchErrors[role] = '';
-      if (data.launch && data.launch.state === 'exited') {
-        toast('模块进程启动后很快退出，请查看日志', 'error');
+      if (data.launch?.state === 'exited') {
+        toast(`${name} 进程启动后退出，请查看日志`, 'error');
+      } else if (action === 'stop') {
+        if (!data.ok) state.moduleLaunchErrors[role] = data.message;
+        toast(`${name}：${data.message}`, data.ok ? undefined : 'error');
       } else {
-        toast('已拉起独立模块进程，服务会在后台加载');
+        const verb = data.stop?.state === 'stopped' ? '重启' : '启动';
+        toast(`${name} 已${verb}，服务正在加载`);
       }
-      refreshStatus();
     } catch (err) {
       state.moduleLaunch[role] = null;
       if (err.message !== '需要访问令牌') {
         state.moduleLaunchErrors[role] = err.message;
-        toast(err.message, 'error');
+        toast(`${name} ${label}失败：${err.message}`, 'error');
       }
     } finally {
-      if (state.selectedRole === role) {
-        const currentButton = $('#module-start-btn');
-        if (currentButton) currentButton.textContent = '启动本地模块';
-        renderModuleLaunch();
+      delete state.moduleBusy[role];
+      renderModuleLaunch();
+      refreshStatus();
+      delete state.remote[role];
+      if (state.view === 'modules' && state.selectedRole === role) {
+        renderRemotePanel();
+        loadRemote(role);
       }
     }
   }
@@ -1035,6 +1064,9 @@ function renderModuleTabs() {
   }
 
   async function runBulkModuleAction(action) {
+    if (state.bulkBusy || Object.keys(state.moduleBusy).length) return;
+    state.bulkBusy = true;
+    renderModuleLaunch();
     const start = action === 'start';
     const endpoint = start ? '/api/modules/start-all' : '/api/modules/stop-all';
     const button = $(start ? '#start-all-modules-btn' : '#stop-all-modules-btn');
@@ -1046,24 +1078,21 @@ function renderModuleTabs() {
       const data = await request(endpoint, { method: 'POST' });
       const results = data.results || [];
       results.forEach((item) => {
-        if (start) {
-          if (item.launch) state.moduleLaunch[item.role] = item.launch;
-        } else {
-          state.moduleLaunch[item.role] = null;
-        }
+        state.moduleLaunchErrors[item.role] = item.ok ? '' : item.message;
+        state.moduleLaunch[item.role] = item.launch || item;
       });
       renderBulkModuleResults(results, action);
       refreshStatus();
       if (state.view === 'modules') {
         renderModuleTabs();
-        renderModuleForm();
         loadRemote(state.selectedRole);
       }
     } catch (err) {
       if (err.message !== '需要访问令牌') toast(err.message, 'error');
     } finally {
       if (button) { button.disabled = false; button.textContent = original; }
-      if (other) other.disabled = false;
+      state.bulkBusy = false;
+      renderModuleLaunch();
     }
   }
 
@@ -1613,7 +1642,8 @@ async function remoteAction(role, payload, successText = '操作已完成') {
     if (tab) { switchModule(tab.dataset.moduleTab); return; }
     if (event.target.closest('[data-retry-boot]')) { boot(); return; }
     if (event.target.closest('#module-test-btn')) { testModule(); return; }
-    if (event.target.closest('#module-start-btn')) { launchModule(); return; }
+    const service = event.target.closest('[data-service]');
+    if (service) { controlModule(service.dataset.service); return; }
     if (event.target.closest('#start-all-modules-btn')) { runBulkModuleAction('start'); return; }
     if (event.target.closest('#stop-all-modules-btn')) { runBulkModuleAction('stop'); return; }
     if (event.target.closest('#shutdown-service-btn')) { shutdownService(); return; }

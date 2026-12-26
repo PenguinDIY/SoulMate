@@ -11,7 +11,9 @@ import logging
 import random
 import socket
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,7 @@ from .timeline import joined_lines, performance_segments
 from .playback import open_stream_player, play_wav_file
 from .launcher import (
     LaunchError,
+    build_launch_command,
     find_kws_processes,
     find_service_processes,
     launch_module,
@@ -153,6 +156,7 @@ class PipelineManager:
             role: create_adapter(role, self._config["modules"][role]) for role in ROLE_ORDER
         }
         self._run_lock = asyncio.Lock()
+        self._process_locks = {role: threading.Lock() for role in ROLE_ORDER}
         self._adapters_closed = False
         self._tasks: set[asyncio.Task[Any]] = set()
         self._watcher_task: asyncio.Task[Any] | None = None
@@ -445,17 +449,41 @@ class PipelineManager:
             **health.as_dict(),
         }
 
+    @contextmanager
+    def _process_operation(self, role: str):
+        # Reject overlapping requests rather than queueing a second restart.
+        lock = self._process_locks[role]
+        if not lock.acquire(blocking=False):
+            raise LaunchError("该模块正在执行进程操作，请稍后再试")
+        try:
+            yield copy.deepcopy(self._config["modules"][role])
+        finally:
+            lock.release()
+
     def launch_local_module(self, role: str) -> dict[str, Any]:
-        """Start the module project as a detached, independent process."""
-        module = copy.deepcopy(self._config["modules"][role])
-        spec = launch_spec(role, str(module.get("kind") or ""))
-        if spec is None:
-            raise LaunchError("This module kind does not support local launching")
-        return launch_module(role, module, self.data_dir / "logs")
+        with self._process_operation(role) as module:
+            return launch_module(role, module, self.data_dir / "logs")
 
     def stop_local_module(self, role: str) -> dict[str, Any]:
-        """Stop the local process(es) serving one module's configured port."""
-        module = copy.deepcopy(self._config["modules"][role])
+        with self._process_operation(role) as module:
+            return self._stop_module_processes(role, module)
+
+    def restart_local_module(self, role: str) -> dict[str, Any]:
+        with self._process_operation(role) as module:
+            # Validate the project and runtime before interrupting a working service.
+            command = build_launch_command(role, module)
+            stopped = self._stop_module_processes(role, module)
+            if not stopped["ok"]:
+                raise LaunchError(stopped["message"])
+            launch = module["launch"]
+            host, port = _connect_host(launch["host"]), int(launch["port"])
+            if _tcp_listening(host, port):
+                raise LaunchError(f"端口 {port} 仍被占用，未启动新进程")
+            started = launch_module(role, module, self.data_dir / "logs", builder=lambda *_: command)
+            return {"ok": started["state"] == "running", "stop": stopped, "launch": started}
+
+    def _stop_module_processes(self, role: str, module: dict[str, Any]) -> dict[str, Any]:
+        """Stop only the local processes matching this saved configuration."""
         kind = str(module.get("kind") or "")
         spec = launch_spec(role, kind)
         if spec is None:
@@ -692,11 +720,11 @@ class PipelineManager:
         return results
 
     def _restart_local_kws_service(self, module: dict[str, Any]) -> dict[str, Any]:
-        """Fully restart the KWS service process so keywords are reloaded.
+        """A kernel-only restart reuses the cached WakeWordDetector and old keywords."""
+        with self._process_operation("wake"):
+            return self._reload_kws_process(module)
 
-        KWS's own ``/api/kernel/restart`` only stops/starts the worker and
-        reuses the cached WakeWordDetector, so it keeps the old keyword file.
-        """
+    def _reload_kws_process(self, module: dict[str, Any]) -> dict[str, Any]:
         launch = module.get("launch") or {}
         host = str(launch.get("host") or "127.0.0.1").strip()
         port = int(launch.get("port") or 0)

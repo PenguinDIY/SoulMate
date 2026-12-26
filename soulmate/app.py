@@ -250,6 +250,22 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"launch": launched}
 
+    @app.post("/api/modules/{role}/stop")
+    async def stop_local_module(role: str):
+        get_adapter(role)
+        try:
+            return await asyncio.to_thread(manager.stop_local_module, role)
+        except (LaunchError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/modules/{role}/restart")
+    async def restart_local_module(role: str):
+        get_adapter(role)
+        try:
+            return await asyncio.to_thread(manager.restart_local_module, role)
+        except (LaunchError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/wake-words/sync")
     async def sync_wake_words():
         try:

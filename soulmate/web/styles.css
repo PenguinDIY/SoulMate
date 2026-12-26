@@ -551,6 +551,10 @@ code { font-family: var(--mono); font-size: 0.92em; color: var(--accent-2); }
 #launch-panel { flex: 1; }
 #launch-panel > .form-grid { flex-grow: 1; align-content: space-evenly; }
 #launch-panel h3 { font-size: 18px; }
+.service-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.service-controls .btn { padding-inline: 4px; gap: 5px; }
+.service-controls .btn-danger:hover:not(:disabled) { background: #ff72852b; border-color: var(--err); }
+.service-controls .btn:disabled svg { display: none; }
 .process-status:empty { display: none; }
 .launch-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .launch-head h3 { margin-top: 4px; font-size: 15px; font-weight: 640; letter-spacing: -0.01em; }

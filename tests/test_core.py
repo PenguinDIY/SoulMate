@@ -2392,3 +2392,65 @@ def test_permanent_timeline_failure_stops_at_bad_segment(tmp_path):
         assert "2/3" in run["error"]
         assert tts.texts == ["第一段", "第二段", "第二段"]
         assert [c["text"] for c in avatar.commands if c["type"] == "speak"] == ["第一段"]
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_single_module_stop_restart_routes(tmp_path, monkeypatch, role):
+    store = make_store(tmp_path, wake_kind="kws", pipeline={"auto_launch_modules": False})
+    app = make_app(store)
+    port = store.config["modules"][role]["launch"]["port"]
+    calls = []
+    command = object()
+
+    def build(selected, config):
+        assert selected == role
+        calls.append("validate")
+        return command
+
+    def launch(selected, config, log_dir, *, builder):
+        assert selected == role and builder(selected, config) is command
+        calls.append("launch")
+        return {"role": selected, "pid": 678, "state": "running"}
+
+    monkeypatch.setattr(pipeline_module, "build_launch_command", build)
+    monkeypatch.setattr(pipeline_module, "launch_module", launch)
+    monkeypatch.setattr(pipeline_module, "find_service_processes", lambda p, *_: calls.append(p) or [123])
+    monkeypatch.setattr(pipeline_module, "stop_local_processes", lambda ids: calls.append(ids) or [])
+    monkeypatch.setattr(pipeline_module, "_tcp_listening", lambda *_: False)
+    with TestClient(app) as client:
+        response = client.post(f"/api/modules/{role}/stop")
+        assert response.json()["state"] == "stopped"
+        assert calls == [port, [123]]
+        calls.clear()
+        response = client.post(f"/api/modules/{role}/restart")
+        assert response.json()["launch"]["pid"] == 678
+        assert calls == ["validate", port, [123], "launch"]
+        monkeypatch.setattr(pipeline_module, "find_service_processes", lambda *_: [])
+        assert client.post(f"/api/modules/{role}/stop").json()["state"] == "not_running"
+        restarted = client.post(f"/api/modules/{role}/restart").json()
+        assert restarted["ok"] and restarted["stop"]["state"] == "not_running"
+
+
+def test_single_module_control_guards(tmp_path, monkeypatch):
+    store = make_store(tmp_path, pipeline={"auto_launch_modules": False})
+    store.update({"modules": {"tts": {"launch": {"host": "192.0.2.1"}}}})
+    app = make_app(store)
+    monkeypatch.setattr(pipeline_module, "launch_module", lambda *a, **kw: pytest.fail("unexpected launch"))
+    monkeypatch.setattr(pipeline_module, "find_service_processes", lambda *_: pytest.fail("unexpected stop"))
+    with TestClient(app) as client:
+        for action in ("stop", "restart"):
+            assert client.post(f"/api/modules/unknown/{action}").status_code == 404
+            assert client.post(f"/api/modules/wake/{action}").status_code == 400
+        assert client.post("/api/modules/asr/restart").status_code == 400  # no project
+        monkeypatch.setattr(pipeline_module, "build_launch_command", lambda *_: object())
+        for action in ("stop", "restart"):
+            assert client.post(f"/api/modules/tts/{action}").status_code == 400
+        with app.state.manager._process_operation("asr"):
+            assert client.post("/api/modules/asr/restart").status_code == 400
+        monkeypatch.setattr(pipeline_module, "find_service_processes", lambda *_: [987])
+        monkeypatch.setattr(pipeline_module, "stop_local_processes", lambda ids: ids)
+        assert not client.post("/api/modules/asr/stop").json()["ok"]
+        assert client.post("/api/modules/asr/restart").status_code == 400
+        monkeypatch.setattr(pipeline_module, "find_service_processes", lambda *_: [])
+        monkeypatch.setattr(pipeline_module, "_tcp_listening", lambda *_: True)
+        assert client.post("/api/modules/asr/restart").status_code == 400

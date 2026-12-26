@@ -261,7 +261,7 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 
 `auto_launch_modules` 可在面板「模块管理 → 管线偏好」关闭。自动拉起和手动“一键启动”都不会接管或停止已运行的模块进程。
 
-点击“启动本地模块”时，面板会先保存当前模块配置，然后以**独立进程**拉起该项目；启动输出写入 `data/logs/<role>.log`。启动后用“测试连接”或模块状态查看服务是否就绪，必要时直接查看日志文件。顶部“一键启动”会按唤醒 → ASR → 对话 → 合成 → 形象的顺序启动五个可本地启动的项目，跳过 `openai_*` / `manual` 等不支持本地的适配器，并用顶部显示约 3 秒的消息汇总每个模块的结果；“一键关闭”会按模块配置的端口和对应的命令行特征（如 `kws.server`、`app.server`、`src/server.js`、`webui.py`）查找本地进程并结束，同时清理残留的重复实例。停止只匹配本地主机、Python/Node 进程、端口/项目路径特征，不会在端口配置错误时贸然结束其它服务；远程主机上的模块不支持从这里关闭。模块进程不与 SoulMate 生命周期绑定，配置热切换或保存不会自动停止已运行的模块。KWS / ASR / CosyVoice 的启动方式依赖 PowerShell，Animus 与 Avatar 依赖 Node.js；`openai_*` 适配器没有本地项目，不能从这里启动。修改启动配置不会自动停止已经运行的模块进程，需要先点“一键关闭”或自行停止旧进程后再启动。CosyVoice 的启动脚本固定监听 `0.0.0.0`，绑定 IP 仅用于同步 Base URL。
+在“模块管理 → 本地服务管理”点击“启动”时，面板会先保存当前模块配置，然后以**独立进程**拉起该项目；启动输出写入 `data/logs/<role>.log`。启动后用“测试连接”或模块状态查看服务是否就绪，必要时直接查看日志文件。顶部“一键启动”会按唤醒 → ASR → 对话 → 合成 → 形象的顺序启动五个可本地启动的项目，跳过 `openai_*` / `manual` 等不支持本地的适配器，并用顶部显示约 3 秒的消息汇总每个模块的结果；“一键关闭”会按模块配置的端口和对应的命令行特征（如 `kws.server`、`app.server`、`src/server.js`、`webui.py`）查找本地进程并结束，同时清理残留的重复实例。停止只匹配本地主机、Python/Node 进程、端口/项目路径特征，不会在端口配置错误时贸然结束其它服务；远程主机上的模块不支持从这里关闭。模块进程不与 SoulMate 生命周期绑定，配置热切换或保存不会自动停止已运行的模块。KWS / ASR / CosyVoice 的启动方式依赖 PowerShell，Animus 与 Avatar 依赖 Node.js；`openai_*` 适配器没有本地项目，不能从这里启动。“关闭”和“重启”只操作当前模块，使用已保存的配置，不会保存页面上的草稿。重启前先校验项目和运行时；模块未运行时直接启动，停止失败或端口仍占用时中止。更换端口前应先关闭旧进程，再保存新端口并启动。CosyVoice 的启动脚本固定监听 `0.0.0.0`，绑定 IP 仅用于同步 Base URL。
 
 侧栏“退出服务”会先弹出确认框，然后调用 `POST /api/shutdown`；通过 `python -m soulmate` 启动时，面板请求会在约 0.3 秒后让 Uvicorn 退出，并在关闭客户端连接前播放“退出服务”条件语句。若使用其他 ASGI 宿主且未接入关闭回调，接口返回 400 并提示当前启动方式不支持从面板退出。
 
@@ -312,6 +312,8 @@ data/
 | GET | `/api/modules/{role}/remote` | 读取远端信息（KWS 内核与阈值、Animus provider/人格/会话、CosyVoice 音色与显存搬运状态、Avatar 展示状态/动作等） |
 | PUT | `/api/modules/wake/remote` | 更新 KWS 的 `speaker_threshold`、`wake_threshold`、`auto_transcribe` |
 | POST | `/api/modules/{role}/actions` | 远端动作：KWS `restart`/`enable`/`disable`；Animus `switch_persona`/`set_default_model`/`reset_latest_session`；CosyVoice `offload`/`load`（`load` 可带 `force: true`）；Avatar `enter`/`leave`/`stop`/`action`（`action` 需带 `name`） |
+| POST | `/api/modules/{role}/stop` | 仅停止该模块匹配的本机进程，返回 `ok`、`state`、`pids` 和 `message`；未运行时为 `not_running` |
+| POST | `/api/modules/{role}/restart` | 校验后按已保存配置重启本机模块，返回 `ok`、`stop` 和 `launch`；不支持或端口未释放时返回 400 |
 | POST | `/api/modules/{role}/launch` | 按当前已保存的模块配置拉起本地项目为独立进程，返回 PID、日志路径与启动结果；不支持或路径/运行时错误返回 400 |
 | POST | `/api/modules/start-all` | 一键启动五个角色中所有可本地启动的项目，返回逐个模块的结果；不支持本地的模块标记为跳过 |
 | POST | `/api/modules/stop-all` | 一键关闭端口和命令行特征匹配到的本地模块进程，返回逐个模块的结果；远程主机或不支持本地的模块跳过/报错 |
