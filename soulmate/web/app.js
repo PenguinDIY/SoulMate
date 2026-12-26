@@ -551,7 +551,7 @@ function renderModuleTabs() {
           <div class="module-actions">
             <button class="btn btn-ghost" type="button" id="wake-sync-btn" ${draft.kind === 'kws' ? '' : 'disabled'}>同步并重启 KWS</button>
             <span class="spacer"></span>
-            <span class="hint">需要先在下方“本地项目启动”中填写 KWS 项目路径</span>
+            <span class="hint">请先在“本地项目启动”中填写 KWS 项目路径</span>
           </div>
           <div class="process-status" id="wake-sync-result"></div>
         </div>` : '';
@@ -595,41 +595,40 @@ function renderModuleTabs() {
         </div>
         <div id="module-test-result" class="test-result" hidden></div>
         ${wakeWordsSection}
-        <div class="launch-section">
-          <div class="launch-head">
-            <div><span class="eyebrow">LOCAL LAUNCH</span><h3>本地项目启动</h3></div>
-            <span class="tiny-badge">${launchable ? '可从此处启动项目' : '当前适配器不支持'}</span>
-          </div>
-          <div class="form-grid">
-            <div class="field is-full">
-              <span class="field-label">项目路径</span>
-              <input type="text" name="launch_project_path" value="${esc(launch.project_path || '')}" placeholder="${esc(launchable ? (launchInfo.project_hint || '项目根目录') : '当前适配器不支持本地启动')}" ${launchable ? '' : 'disabled'}>
-              <div class="help">${launchable ? '记录该模块项目的仓库根目录；启动时会使用该项目自带的启动脚本。' : '当前适配器没有对应的本地项目。'}</div>
-            </div>
-            <div class="field">
-              <span class="field-label">绑定 IP</span>
-              <input type="text" name="launch_host" value="${esc(launch.host || '127.0.0.1')}" data-launch-sync ${launchable ? '' : 'disabled'}>
-            </div>
-            <div class="field">
-              <span class="field-label">绑定端口</span>
-              <input type="number" name="launch_port" min="1" max="65535" value="${esc(launch.port ?? '')}" data-launch-sync ${launchable ? '' : 'disabled'}>
-            </div>
-            <div class="field is-full">
-              <span class="field-label">运行时路径（可选）</span>
-              <input type="text" name="launch_runtime_path" value="${esc(launch.runtime_path || '')}" placeholder="Animus / Avatar 需要 Node.js；留空则从 PATH 查找 node" ${launchable ? '' : 'disabled'}>
-              <div class="help">KWS / ASR / CosyVoice 的启动脚本会自行寻找 Python；Animus 与 Avatar 需要 Node.js，系统 PATH 中没有 node 时可填写 node.exe 的完整路径。</div>
-            </div>
-          </div>
-          ${launchNote}
-          <div class="module-actions">
-            <button class="btn btn-primary" type="button" id="module-start-btn" ${launchable ? '' : 'disabled'}>启动本地模块</button>
-            <span class="spacer"></span>
-            <span class="hint">独立进程 · SoulMate 只负责拉起</span>
-          </div>
-          <div class="process-status" id="module-launch-result"></div>
-        </div>
       </form>`;
     $('#module-form-wrap').innerHTML = html;
+    $('#launch-panel').innerHTML = `
+      <div class="launch-head">
+        <div><span class="eyebrow">LOCAL LAUNCH</span><h3>本地项目启动</h3></div>
+        <span class="tiny-badge">${launchable ? '可从此处启动项目' : '当前适配器不支持'}</span>
+      </div>
+      <div class="form-grid">
+        <div class="field is-full">
+          <span class="field-label">项目路径</span>
+          <input type="text" form="module-form" name="launch_project_path" value="${esc(launch.project_path || '')}" placeholder="${esc(launchable ? (launchInfo.project_hint || '项目根目录') : '当前适配器不支持本地启动')}" ${launchable ? '' : 'disabled'}>
+          <div class="help">${launchable ? '记录该模块项目的仓库根目录；启动时会使用该项目自带的启动脚本。' : '当前适配器没有对应的本地项目。'}</div>
+        </div>
+        <div class="field">
+          <span class="field-label">绑定 IP</span>
+          <input type="text" form="module-form" name="launch_host" value="${esc(launch.host || '127.0.0.1')}" data-launch-sync ${launchable ? '' : 'disabled'}>
+        </div>
+        <div class="field">
+          <span class="field-label">绑定端口</span>
+          <input type="number" form="module-form" name="launch_port" min="1" max="65535" value="${esc(launch.port ?? '')}" data-launch-sync ${launchable ? '' : 'disabled'}>
+        </div>
+        <div class="field is-full">
+          <span class="field-label">运行时路径（可选）</span>
+          <input type="text" form="module-form" name="launch_runtime_path" value="${esc(launch.runtime_path || '')}" placeholder="Animus / Avatar 需要 Node.js；留空则从 PATH 查找 node" ${launchable ? '' : 'disabled'}>
+          <div class="help">KWS / ASR / CosyVoice 的启动脚本会自行寻找 Python；Animus 与 Avatar 需要 Node.js，系统 PATH 中没有 node 时可填写 node.exe 的完整路径。</div>
+        </div>
+      </div>
+      ${launchNote}
+      <div class="module-actions">
+        <button class="btn btn-primary" type="button" id="module-start-btn" ${launchable ? '' : 'disabled'}>启动本地模块</button>
+        <span class="spacer"></span>
+        <span class="hint">启动参数随模块配置一起保存</span>
+      </div>
+      <div class="process-status" id="module-launch-result"></div>`;
     renderModuleLaunch();
   }
 
@@ -1724,7 +1723,7 @@ async function onSubmit(event) {
       renderModuleForm();
       return;
     }
-    if (target.matches('#module-form [data-launch-sync]')) {
+    if (target.matches('[data-launch-sync]')) {
       const form = $('#module-form');
       const role = state.selectedRole;
       const draft = state.drafts[role];
@@ -1742,7 +1741,7 @@ async function onSubmit(event) {
         }
       }
     }
-    if (target.closest('#module-form')) {
+    if (target.form?.id === 'module-form') {
       const hint = $('#module-dirty-hint');
       if (hint) hint.textContent = '有未保存的更改';
     }
