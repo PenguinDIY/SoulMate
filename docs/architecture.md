@@ -173,7 +173,8 @@ sequenceDiagram
 
 ## 安全模型
 
-- `SOULMATE_ACCESS_TOKEN` 在 `create_app()` 时读取，空值表示关闭。中间件检查路径以 `/api` 开头且不属于 `/api/health`、`/api/docs`、`/api/openapi.json` 的请求，读取 `X-SoulMate-Token` 并用 `hmac.compare_digest` 与令牌比较；失败返回 401 JSON。`/api` 响应加 `Cache-Control: no-store`。
+- 面板令牌 `SOULMATE_ACCESS_TOKEN` 在 `create_app()` 时读取。除公开的 `/api/health`、`/api/docs`、`/api/openapi.json` 与独立鉴权的汇报 API，面板 API 在设置令牌时校验 `X-SoulMate-Token`，未设置时拒绝非回环 IP。`/api/report-access` 管理与 Studio 同样要求回环客户端、本机 Host 和同源请求。
+- `reports.py` 在 `data/report-access.json` 原子保存开关、随机密钥的 SHA-256 摘要和预览，默认关闭。`/api/reports/v1/` 在解析上传前校验 Bearer 密钥，入队前再次检查。音频和文本复用现有提交方法，表演由 `submit_performance()` 创建跳过 ASR 和 LLM 的运行，在运行锁内按当前能力校验分段，再由 `_output_speech()` 输出。`report` 元数据记录来源 IP 和密钥指纹；管理页统计来自保留的运行，外部查询只返回当前密钥对应的结果字段，不开放面板运行历史、原始音频或内部错误。
 - 令牌保护的是 API，不保护 `/`、`/index.html`、`/static/*` 等静态资源；面板能在没有令牌时加载，但随后会因 401 弹窗并向浏览器 localStorage 写入用户输入的令牌。不存在账号、角色或会话 Cookie；所有客户端共享一个令牌。
 - 默认监听 `127.0.0.1`，适合只在本机使用。内置服务没有 TLS，跨机访问需由调用方或反向代理提供加密；共享令牌模式不等同于多用户权限隔离。
 - `data/config.json` 保存下游 API Key，写入后尝试设置 0600（在 Windows 上权限语义有限）；公共 API 只返回脱敏预览。运行记录含用户文本、回复、用量和录音元数据，需按敏感数据保护。

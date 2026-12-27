@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import logging
 import os
 import time
@@ -22,6 +23,7 @@ from .config import SettingsStore
 from .keywords import KeywordSyncError
 from .launcher import LaunchError
 from .pipeline import PipelineManager
+from .reports import PREFIX as REPORT_PREFIX, ReportAccess, report_router
 from .studio import StudioControl
 
 logger = logging.getLogger("soulmate.app")
@@ -80,20 +82,43 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
     app.state.manager = manager
     app.state.token = token
 
+    reports = ReportAccess(store.data_dir)
+
     @app.middleware("http")
-    async def api_guard(request, call_next):
-        path = request.url.path
-        if token and path.startswith("/api") and path not in (
-            "/api/health",
-            "/api/docs",
-            "/api/openapi.json",
-        ):
+    async def api_guard(request: Request, call_next):
+        path = request.scope["path"]
+        if path.startswith(REPORT_PREFIX + "/"):
+            try:
+                reports.check(request)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                    headers={"Cache-Control": "no-store", **(exc.headers or {})})
+            if request.method == "POST":
+                # Bound multipart spooling and JSON parsing before FastAPI reads the body.
+                length = request.headers.get("content-length", "")
+                if not length.isascii() or not length.isdigit() or len(length) > 10:
+                    return JSONResponse({"detail": "需要 Content-Length"}, status_code=411)
+                limit = 1024 * 1024
+                if path.rstrip("/") == REPORT_PREFIX + "/audio":
+                    limit += store.config["pipeline"]["max_audio_mb"] * 1024 * 1024
+                if int(length) > limit:
+                    return JSONResponse({"detail": "请求体过大"}, status_code=413)
+        elif path.startswith("/api") and path not in ("/api/health", "/api/docs", "/api/openapi.json"):
             provided = request.headers.get("x-soulmate-token") or ""
-            if not hmac.compare_digest(provided, token):
+            if token and not hmac.compare_digest(provided.encode(), token.encode()):
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "A valid X-SoulMate-Token header is required."},
                 )
+            # Binding the server to a LAN address for reports must not also open
+            # the panel's unguarded pipeline, config or process controls.
+            if not token and request.client:
+                try:
+                    remote = not ipaddress.ip_address(request.client.host).is_loopback
+                except ValueError:  # Non-TCP ASGI transports do not have a peer IP.
+                    remote = False
+                if remote:
+                    return JSONResponse({"detail": "远程面板访问需要设置 SOULMATE_ACCESS_TOKEN"}, status_code=403)
         response = await call_next(request)
         if path.startswith("/api"):
             response.headers["Cache-Control"] = "no-store"
@@ -159,22 +184,24 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
 
     studio = StudioControl(store)
 
-    def check_studio_request(request: Request):
+    def require_local_panel(request: Request):
         local = {"127.0.0.1", "::1"}
         origin = request.headers.get("origin")
         if (not request.client or request.client.host not in local or
                 request.url.hostname not in local | {"localhost"} or
                 (origin is not None and origin != str(request.base_url).rstrip("/"))):
-            raise HTTPException(403, "请从本机回环地址访问 SoulMate 面板管理 Studio")
+            raise HTTPException(403, "请从本机回环地址访问 SoulMate 面板进行管理")
+
+    app.include_router(report_router(manager, reports, require_local_panel))
 
     @app.get("/api/modules/tts/studio")
     async def studio_status(request: Request):
-        check_studio_request(request)
+        require_local_panel(request)
         return await studio.run("status")
 
     @app.post("/api/modules/tts/studio/{action}")
     async def control_studio(request: Request, action: str, payload: dict[str, Any] = Body(default={})):
-        check_studio_request(request)
+        require_local_panel(request)
         if action not in ("open", "stop"):
             raise HTTPException(404, "未知 Studio 操作")
         idle = payload.get("idle_seconds", 600)

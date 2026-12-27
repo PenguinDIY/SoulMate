@@ -42,6 +42,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4M8 8v8M12 5v14M16 8v8M20 10v4"/></svg>
           <span>条件语句</span>
         </button>
+        <button class="nav-btn" data-view="api">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5M17 7l5 5-5 5M14 4l-4 16"/></svg>
+          <span>API 管理</span>
+        </button>
         <button class="nav-btn" data-view="runs">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
           <span>运行记录</span>
@@ -270,6 +274,65 @@
               <span class="hint">保存后立即生效。</span>
             </div>
           </form>
+        </div>
+      </section>
+
+      <section class="view" id="view-api" data-view-panel="api">
+        <div class="report-grid">
+          <section class="card">
+            <div class="card-head">
+              <div><span class="eyebrow">API ACCESS</span><h2>外部调用</h2></div>
+              <label class="switch-row">
+                <input type="checkbox" id="report-enabled" aria-label="允许外部调用" disabled>
+                <span class="switch-ui" aria-hidden="true"></span><span id="report-state">正在读取…</span>
+              </label>
+            </div>
+            <div class="report-key-row">
+              <div>密钥预览 <code id="report-preview">—</code></div>
+              <button class="btn btn-danger btn-sm" type="button" id="report-rotate" disabled>重置密钥</button>
+            </div>
+            <div id="report-secret" hidden>
+              <strong>请立即保存新密钥</strong>
+              <p>离开或重新加载本页后，只能看到预览。</p>
+              <div class="report-key-row">
+                <code id="report-key"></code>
+                <button class="btn btn-primary btn-sm" type="button" id="report-copy">复制密钥</button>
+              </div>
+            </div>
+            <p class="hint">首次开启时生成专用密钥，与面板访问令牌不同。SoulMate 默认只监听本机，开启 API 不会改变监听地址。请勿将服务直接暴露到公网。</p>
+            <p id="report-error" class="error-banner" role="alert" hidden></p>
+          </section>
+          <section class="card report-guide">
+            <div class="card-head"><div><span class="eyebrow">QUICK START</span><h2>调用说明</h2></div></div>
+            <p>服务地址 <code id="report-base"></code></p>
+            <p>所有请求均需携带 <code>Authorization: Bearer &lt;key&gt;</code></p>
+            <dl>
+              <dt><code>POST /api/reports/v1/audio</code></dt>
+              <dd>用 <code>multipart/form-data</code> 的 <code>file</code> 字段上传音频。</dd>
+              <dt><code>POST /api/reports/v1/text</code></dt>
+              <dd>JSON <code>{"text":"你好"}</code></dd>
+              <dt><code>POST /api/reports/v1/performance</code></dt>
+              <dd>JSON <code>{"segments":[{"text":"欢迎回来"}]}</code></dd>
+            </dl>
+            <details>
+              <summary>表演分段的可选参数</summary>
+              <p>每段可指定 <code>voice</code>（音色）、<code>speed</code>（语速）和 <code>actions</code>（动作列表）。例如 <code>"actions":[{"type":"motion","name":"挥手"}]</code>。表情的类型为 <code>expression</code>，名称以当前形象为准。</p>
+            </details>
+            <p class="hint">受理后返回 <code>202</code>，包含 <code>id</code>、<code>status</code> 和 <code>status_url</code>。向 <code>status_url</code> 发送 <code>GET</code> 请求查询进度。</p>
+          </section>
+          <section class="card report-usage">
+            <div class="card-head">
+              <div><span class="eyebrow">USAGE</span><h2>调用记录</h2></div>
+              <button class="btn btn-ghost btn-sm" type="button" id="report-refresh">刷新记录</button>
+            </div>
+            <div class="report-counts">
+              <div class="stat-card"><span>音频</span><strong id="report-audio">—</strong></div>
+              <div class="stat-card"><span>文本</span><strong id="report-text">—</strong></div>
+              <div class="stat-card"><span>表演</span><strong id="report-performance">—</strong></div>
+            </div>
+            <p class="hint">仅统计仍保留的外部运行。下方显示最近 50 条，页面可见时自动刷新。</p>
+            <div id="report-recent"></div>
+          </section>
         </div>
       </section>
 

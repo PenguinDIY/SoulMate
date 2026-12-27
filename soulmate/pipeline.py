@@ -111,7 +111,7 @@ async def _chat_result(adapter: BaseAdapter, transcript: str, kwargs: dict[str, 
 
 
 def _now() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
 
 
 def _prepare_tts_wav(audio: bytes) -> tuple[bytes, bytes, int, int, int]:
@@ -301,6 +301,20 @@ class PipelineManager:
             self._runs.values(), key=lambda item: item.get("created_at") or "", reverse=True
         )
         return [self.public_run(run) for run in ordered[offset : offset + limit]]
+
+    def report_activity(self) -> dict[str, Any]:
+        """Summarize retained API submissions without copying transcripts or audio metadata."""
+        counts = dict.fromkeys(("audio", "text", "performance"), 0)
+        rows = []
+        for run in self._runs.values():
+            if not run.get("report"):
+                continue
+            kind = run["input"]["type"]
+            counts[kind] += 1
+            rows.append({"id": run["id"], "kind": kind, "client": run["report"]["client"],
+                         "created_at": run["created_at"], "status": run["status"]})
+        rows.sort(key=lambda row: row["created_at"], reverse=True)
+        return {"counts": counts, "recent": rows[:50]}
 
     def summary(self) -> dict[str, Any]:
         active = [run for run in self._runs.values() if run.get("status") in ("queued", "running")]
@@ -1348,10 +1362,17 @@ class PipelineManager:
     def _new_run_id() -> str:
         return datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
 
-    def _spawn_run(self, run_id: str) -> None:
+    def _enqueue(self, run: dict[str, Any], report: dict[str, str] | None) -> dict[str, Any]:
+        if report is not None:
+            run["report"] = report
+            run["origin"] = "api_" + run["input"]["type"]
+        run_id = run["id"]
+        self._save_run(run)
+        self._runs[run_id] = run
         task = asyncio.create_task(self._execute(run_id), name=f"run-{run_id}")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return self.public_run(run)
 
     def submit_audio(
         self,
@@ -1362,6 +1383,7 @@ class PipelineManager:
         *,
         recording: dict[str, Any] | None = None,
         detail: str = "",
+        report: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         if not audio:
             raise ValueError("Audio is empty")
@@ -1409,12 +1431,16 @@ class PipelineManager:
             "output_file": None,
             "output_audio_url": None,
         }
-        self._runs[run_id] = run
-        self._save_run(run)
-        self._spawn_run(run_id)
-        return self.public_run(run)
+        return self._enqueue(run, report)
 
-    def submit_text(self, text: str) -> dict[str, Any]:
+    def submit_text(self, text: str, *, report: dict[str, str] | None = None) -> dict[str, Any]:
+        return self._submit_lines(text, report)
+
+    def submit_performance(self, segments: list[dict[str, Any]], *, report: dict[str, str]) -> dict[str, Any]:
+        return self._submit_lines(joined_lines(segments), report, segments)
+
+    def _submit_lines(self, text: str, report: dict[str, str] | None,
+                      segments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         value = str(text or "").strip()
         if not value:
             raise ValueError("Text is empty")
@@ -1453,10 +1479,11 @@ class PipelineManager:
             "output_file": None,
             "output_audio_url": None,
         }
-        self._runs[run_id] = run
-        self._save_run(run)
-        self._spawn_run(run_id)
-        return self.public_run(run)
+        if segments is not None:
+            input_stage["detail"] = "Performance input"
+            run["input"] = {"type": "performance", "segments": segments}
+            run["stages"][2] = _stage("llm", "skipped", "Direct performance")
+        return self._enqueue(run, report)
 
     @staticmethod
     def _find_stage(run: dict[str, Any], key: str) -> dict[str, Any] | None:
@@ -1896,7 +1923,10 @@ class PipelineManager:
         modules = self._config["modules"]
         adapters = self._adapters
         transcript = str(run.get("transcript") or "")
-        if run.get("origin") != "panel_text":
+        if run["input"]["type"] == "performance":
+            await self._perform(run)
+            return
+        if run["input"]["type"] == "audio":
             self._start_stage(run, "asr")
             if not modules["asr"].get("enabled"):
                 raise _StageFailure("asr", "ASR module is disabled")
@@ -1992,6 +2022,33 @@ class PipelineManager:
                 speaker.cancel()
                 await asyncio.gather(speaker, return_exceptions=True)
 
+    async def _perform(self, run: dict[str, Any]) -> None:
+        """Use an explicit timeline, never entering ASR, chat or live sentence generation."""
+        self._start_stage(run, "tts")
+        pipeline = self._config["pipeline"]
+        parts = run["input"]["segments"]
+        context = None
+        if (pipeline["tts_avatar"] and pipeline["tts_actions"] and pipeline["tts_playback"] != "manual"
+                and any(part.get("actions") for part in parts)):
+            context = await self._avatar_chat_context()
+        if context is None:
+            voices = await self._tts_voice_choices() if any(part.get("voice") for part in parts) else []
+            context = {"actions": [], "voices": voices}
+        context["timeline"] = True
+        if not pipeline["tts_dynamic_voice"]:
+            context["voices"] = []
+        timeline = performance_segments(parts, context, clean=pipeline["clean_tts_text"])
+        if not timeline:
+            raise _StageFailure("tts", "Performance contains an empty or unspeakable segment")
+        if not pipeline["tts_dynamic_speed"]:
+            for part in timeline:
+                part.pop("speed", None)
+        run["reply"] = joined_lines(timeline)
+        run["avatar"] = {"segments": timeline, "actions": [cue for part in timeline for cue in part["actions"]]}
+        async with self._speech_lock:
+            detail = await self._output_speech(run, run["reply"], timeline=timeline)
+        self._complete_run(run, detail)
+
     async def _deliver_reply(self, run: dict[str, Any], result: Any, avatar_context: dict[str, Any] | None,
                              allow_actions: bool, live: LiveLines | None, speaker: asyncio.Task | None) -> None:
         pipeline = self._config['pipeline']
@@ -2068,6 +2125,9 @@ class PipelineManager:
                     voice_override=voice_override, speed_override=speed_override,
                     legacy_split=not (avatar_context and avatar_context.get("timeline")),
                 )
+        self._complete_run(run, detail)
+
+    def _complete_run(self, run: dict[str, Any], detail: str) -> None:
         self._finish_stage(run, "tts", detail)
         run["status"] = "succeeded"
         run["error"] = None
