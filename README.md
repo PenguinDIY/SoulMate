@@ -144,7 +144,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 - **语音输出**：集中设置默认音色与语速、动态音色与语速、播放方式、PCM 流式播放、时间线与预合成、朗读文本清理、Avatar 口型和动作。顶部显示设置对应的优先输出路径，点击“保存语音输出”生效。“面板自动播放（备用）”仅保存在当前浏览器，适用于语音实验页的对话和各页面的条件播报。选择“仅合成，手动回放”时，两类音频均保存到运行记录，不自动出声或驱动形象。
 - **模块管理**：分页配置五个角色的适配器类型、启用状态、地址、API Key 和选项；可测试健康、查看/修改远端状态，并调整管线参数。SoulMate 启动时会自动检测并拉起未运行的本地模块（可通过 `pipeline.auto_launch_modules` 关闭）。侧边栏提供**显存搬运**切换开关，可直接把 CosyVoice 合成模型在显存和内存之间搬运；CosyVoice 页的远端卡片显示对应状态。唤醒页还提供独立的**唤醒词词表**编辑器，并可把词表同步到本地 KWS 项目（写入 `config/keywords_raw.txt`、运行 `scripts/build-keywords.ps1`，并**完整重启 KWS 服务进程**让新关键词生效）。Avatar 页的远端卡片显示模型、展示相位/可见性、客户端与就绪数，并提供“探出头 · 进入”“发送动作”和“退场”按钮；动作列表来自 Avatar 项目的 `avatar.config.json`，虚拟形象本身显示在独立网页或桌面悬浮窗中，本面板不做内嵌。还可以记录本地项目路径、绑定 IP/端口和可选运行时，并直接拉起对应的独立模块进程；页面顶部提供“一键启动”和“一键关闭”来批量处理五个本地模块。保存后立即热切换。
 - **条件语句**：为启动、退出、释放显存和加载显存设置固定播报。随机选句后直接进入语音输出，不经过 Animus；开启时间线时可用换行指定分段。
-- **API 管理**：在本机开启或关闭[对外汇报](#对外汇报-api)、复制或重置专用密钥，按音频、文本、表演查看调用次数和最近运行。默认关闭。
+- **API 管理**：在本机开启或关闭[对外汇报](#对外汇报-api)，按音频、文本、表演查看调用次数和最近运行。默认关闭。
 - **运行记录**：查看每次运行的来源、状态、输入、转写、流式与最终回复、各阶段耗时和错误；可播放输出音频、回看输入音频。若启用了令牌，可通过侧栏“访问令牌”重新输入（保存在浏览器 `localStorage`）。
 
 ## 配置详解
@@ -321,17 +321,16 @@ data/
 
 ## 对外汇报 API
 
-从运行 SoulMate 的设备打开 `http://127.0.0.1:50050` → **API 管理** → **外部调用**。首次开启时复制专用密钥，离开页面后只显示预览。开关立即生效并跨重启保存；关闭会拒绝新提交、查询和音频下载，不中断已受理的任务。重新开启沿用原密钥，重置则立即作废原密钥，且新密钥无法读取此前的结果。密钥丢失请重置。
+从运行 SoulMate 的设备打开 `http://127.0.0.1:50050` → **API 管理** → **外部调用**。开启后，本机程序无需密钥或面板令牌即可提交汇报、查询进度、下载合成音频。开关立即生效并跨重启保存；关闭会拒绝这些请求，不中断已受理的任务。
 
-所有外部请求都使用 `Authorization: Bearer <密钥>`，无需提供面板令牌。下面的 Python 示例使用已安装的 `httpx`；先把密钥放入调用方环境变量 `SOULMATE_REPORT_KEY`。三个调用**按需选一个**，每次 POST 都会触发一轮真实运行。
+下面的 Python 示例使用已安装的 `httpx`。三个调用**按需选一个**，每次 POST 都会触发一轮真实运行。
 
 ```python
-import os, time
+import time
 import httpx
 
-headers = {"Authorization": "Bearer " + os.environ["SOULMATE_REPORT_KEY"]}
 base = "/api/reports/v1"
-with httpx.Client(base_url="http://127.0.0.1:50050", headers=headers, timeout=60) as client:
+with httpx.Client(base_url="http://127.0.0.1:50050", timeout=60, trust_env=False) as client:
     # 1. 音频 → ASR → Animus → 语音输出。上传文件字段为 file。
     # with open("report.wav", "rb") as f:
     #     response = client.post(base + "/audio", files={"file": ("report.wav", f, "audio/wav")})
@@ -354,11 +353,11 @@ with httpx.Client(base_url="http://127.0.0.1:50050", headers=headers, timeout=60
         wav = client.get(job["audio_url"]).raise_for_status().content
 ```
 
-- 三个入口均跳过 KWS，与面板共享适配器、Animus 会话策略、串行队列和语音输出设置。音频和文本会进入当前配置的对话服务，可能读写已有会话和记忆；只向可信程序发放密钥。
+- 三个入口均跳过 KWS，与面板共享适配器、Animus 会话策略、串行队列和语音输出设置。音频和文本会进入当前配置的对话服务，可能读写已有会话和记忆；仅在信任本机其他程序时开启。
 - 表演必须包含 1–32 个 `segments`，每段必填非空 `text`，可选 `voice`、`speed`（0.5–2.0）和最多 4 个 `actions`（`type` 为 `motion` 或 `expression`，`name` 为当前 Avatar 支持的名称）。不经过 ASR 或 LLM，不受对话的“边生成边说”和时间线开关影响。遵守动态音色、语速、形象同步和动作开关；不支持的音色或动作会被过滤。手动模式只合成；Avatar 未就绪时仍可生成 WAV。`segments` 返回实际合成计划与时间，`avatar_active` 和 `audio_output` 表示形象及播放路径。
-- `GET /api/reports/v1/runs/{id}` 查询进度，`GET /api/reports/v1/runs/{id}/audio` 下载合成 WAV。只允许查询当前密钥提交且仍保留的汇报，不能读取其他本机运行。`failed` 时查看 `stages`，在面板“运行记录”按 ID 查看具体错误。API 管理按类型统计已受理且仍保留的运行，最近 50 条显示来源 IP、时间、ID 和状态；不计拒绝请求或查询次数。保留数量由 `retain_runs` 控制。
-- 音频遵守 `max_audio_mb`，文本和合并台词遵守 `max_text_chars`。POST 需发送 `Content-Length`（常规文件或 JSON 会自动带上），JSON 上限 1 MiB。参数错误返回 400/422，缺失或无效密钥 401，未开启 403，结果不存在或过期 404，缺少长度 411，请求过大 413，已有 10 个排队或执行中的运行时返回 429。
-- 开启 API 不会改变默认回环监听。跨机使用优先通过 HTTPS 反向代理**仅转发 `/api/reports/v1/`**，或在可信网络中通过 `--host 0.0.0.0` 监听并限制防火墙来源。不要将面板或下游服务暴露给公网。管理开关和重置密钥必须从本机回环地址访问。
+- `GET /api/reports/v1/runs/{id}` 查询进度，`GET /api/reports/v1/runs/{id}/audio` 下载合成 WAV。只允许查询仍保留的 API 汇报，不能读取面板或 KWS 运行。`failed` 时查看 `stages`，在面板“运行记录”按 ID 查看具体错误。API 管理按类型统计已受理且仍保留的运行，最近 50 条显示来源 IP、时间、ID 和状态；不计拒绝请求或查询次数。保留数量由 `retain_runs` 控制。
+- 音频遵守 `max_audio_mb`，文本和合并台词遵守 `max_text_chars`。POST 需发送 `Content-Length`（常规文件或 JSON 会自动带上），JSON 上限 1 MiB。参数错误返回 400/422，未开启、非本机或跨源请求 403，结果不存在或过期 404，缺少长度 411，请求过大 413，已有 10 个排队或执行中的运行时返回 429。
+- 仅允许本机回环客户端访问 `127.0.0.1`、`localhost` 或 `[::1]`，浏览器请求须同源。即使服务监听局域网地址，其他设备也不能直接调用汇报 API。不要通过反向代理将免密接口开放给其他设备。
 
 ## 面板 API 一览
 
@@ -367,9 +366,8 @@ with httpx.Client(base_url="http://127.0.0.1:50050", headers=headers, timeout=60
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | SoulMate 存活检查，始终免鉴权 |
-| GET | `/api/report-access` | 仅本机：外部开关、密钥预览、分类统计和最近 50 次汇报 |
-| PUT | `/api/report-access` | 仅本机：`{"enabled": true}` 开启，`false` 关闭；首次开启返回 `key` |
-| POST | `/api/report-access/rotate` | 仅本机：重置并返回新 `key`，不改变开关状态 |
+| GET | `/api/report-access` | 仅本机：外部开关、分类统计和最近 50 次汇报 |
+| PUT | `/api/report-access` | 仅本机：`{"enabled": true}` 开启，`false` 关闭 |
 | GET | `/api/config` | 读取脱敏配置、服务信息、`auth_required` 与固定条件 `event_options` |
 | PUT | `/api/config` | 提交 `modules`/`pipeline`/`wake_words`/`event_phrases` 更新；校验成功后写入并热切换 |
 | GET | `/api/adapters` | 五个角色的可用 kind、默认地址、`option_fields`、是否支持本地启动等面板元数据 |
@@ -405,7 +403,7 @@ with httpx.Client(base_url="http://127.0.0.1:50050", headers=headers, timeout=60
 
 ## 可选访问令牌
 
-设置非空 `SOULMATE_ACCESS_TOKEN` 并重启后，面板 API 要求 `X-SoulMate-Token: <token>`；未设置时仅允许本机访问。`/api/health`、`/api/docs`、`/api/openapi.json` 仍公开，`/api/reports/v1/` 只接受独立的汇报密钥。静态资源（`/`、`/index.html`、`/static/...`）不要求令牌，页面仍能打开，但 API 请求收到 401 后会弹出“需要访问令牌”；输入的令牌保存在浏览器 `localStorage`，换浏览器/退出后需重新输入。
+设置非空 `SOULMATE_ACCESS_TOKEN` 并重启后，面板 API 要求 `X-SoulMate-Token: <token>`；未设置时仅允许本机访问。`/api/health`、`/api/docs`、`/api/openapi.json` 仍公开，`/api/reports/v1/` 仅在开启后允许本机免密访问。静态资源（`/`、`/index.html`、`/static/...`）不要求令牌，页面仍能打开，但 API 请求收到 401 后会弹出“需要访问令牌”；输入的令牌保存在浏览器 `localStorage`，换浏览器/退出后需重新输入。
 
 这是共享令牌，不是多用户账户或权限系统；它不加密 HTTP，也不保护静态页面内容。默认只监听 `127.0.0.1`；确需跨机访问时请设置令牌并放在可信网络或带 TLS 的反向代理后。
 

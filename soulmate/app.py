@@ -84,12 +84,21 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
 
     reports = ReportAccess(store.data_dir)
 
+    def require_local(request: Request):
+        local = {"127.0.0.1", "::1"}
+        origin = request.headers.get("origin")
+        if (not request.client or request.client.host not in local or
+                request.url.hostname not in local | {"localhost"} or
+                (origin is not None and origin != str(request.base_url).rstrip("/"))):
+            raise HTTPException(403, "请通过本机回环地址访问 SoulMate，不支持跨源请求")
+
     @app.middleware("http")
     async def api_guard(request: Request, call_next):
         path = request.scope["path"]
         if path.startswith(REPORT_PREFIX + "/"):
             try:
-                reports.check(request)
+                require_local(request)
+                reports.check_enabled()
             except HTTPException as exc:
                 return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
                                     headers={"Cache-Control": "no-store", **(exc.headers or {})})
@@ -110,8 +119,7 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
                     status_code=401,
                     content={"detail": "A valid X-SoulMate-Token header is required."},
                 )
-            # Binding the server to a LAN address for reports must not also open
-            # the panel's unguarded pipeline, config or process controls.
+            # Never expose unauthenticated panel controls to the LAN.
             if not token and request.client:
                 try:
                     remote = not ipaddress.ip_address(request.client.host).is_loopback
@@ -184,24 +192,16 @@ def create_app(store: SettingsStore | None = None) -> FastAPI:
 
     studio = StudioControl(store)
 
-    def require_local_panel(request: Request):
-        local = {"127.0.0.1", "::1"}
-        origin = request.headers.get("origin")
-        if (not request.client or request.client.host not in local or
-                request.url.hostname not in local | {"localhost"} or
-                (origin is not None and origin != str(request.base_url).rstrip("/"))):
-            raise HTTPException(403, "请从本机回环地址访问 SoulMate 面板进行管理")
-
-    app.include_router(report_router(manager, reports, require_local_panel))
+    app.include_router(report_router(manager, reports, require_local))
 
     @app.get("/api/modules/tts/studio")
     async def studio_status(request: Request):
-        require_local_panel(request)
+        require_local(request)
         return await studio.run("status")
 
     @app.post("/api/modules/tts/studio/{action}")
     async def control_studio(request: Request, action: str, payload: dict[str, Any] = Body(default={})):
-        require_local_panel(request)
+        require_local(request)
         if action not in ("open", "stop"):
             raise HTTPException(404, "未知 Studio 操作")
         idle = payload.get("idle_seconds", 600)

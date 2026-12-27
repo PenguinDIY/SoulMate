@@ -22,7 +22,7 @@
     output: ['语音输出', '统一管理对话回复和条件播报的语音合成与播放。'],
     modules: ['模块管理', '统一管理五个项目的连接、参数与远端设置。'],
     announcements: ['条件语句', '在服务启动/退出与 CosyVoice 显存搬运时，播放你为每个条件配置的语句。'],
-    api: ['API 管理', '管理外部调用的访问权限、密钥和调用记录。'],
+    api: ['API 管理', '允许本机程序调用汇报接口，查看各类调用记录。'],
     runs: ['运行记录', '每一次语音的来龙去脉都保存在本地。']
   };
   const state = {
@@ -376,14 +376,11 @@
   let reportForbidden = false;
 
   function resetReportAccess() {
-    reportPending = null; // Invalidate late responses, including one-time keys.
+    reportPending = null; // Ignore late responses after leaving the view.
     reportForbidden = false;
-    $('#report-key').textContent = '';
-    $('#report-secret').hidden = true;
-    $('#report-preview').textContent = '—';
     $('#report-state').textContent = '正在读取…';
     $('#report-enabled').checked = false;
-    $('#report-enabled').disabled = $('#report-rotate').disabled = true;
+    $('#report-enabled').disabled = true;
     $('#report-refresh').disabled = false;
     $('#report-error').hidden = true;
     $('#report-recent').replaceChildren();
@@ -394,13 +391,6 @@
     $('#report-enabled').checked = data.enabled;
     $('#report-enabled').disabled = false;
     $('#report-state').textContent = data.enabled ? '已开启' : '已关闭';
-    $('#report-rotate').disabled = !data.key_preview;
-    // The full key lives only in this view, never in a poll response or storage.
-    if (data.key || data.key_preview !== $('#report-preview').textContent) {
-      $('#report-key').textContent = data.key || '';
-      $('#report-secret').hidden = !data.key;
-    }
-    $('#report-preview').textContent = data.key_preview || '尚未生成';
     for (const kind of reportKinds) $(`#report-${kind}`).textContent = data.counts[kind];
     $('#report-recent').innerHTML = data.recent.map(run => `
       <div class="report-entry">
@@ -416,21 +406,19 @@
     if (state.view === 'api' && !document.hidden && !reportForbidden) updateReportAccess();
   }
 
-  async function updateReportAccess(action = 'refresh') {
+  async function updateReportAccess(writing = false) {
+    if (reportPending && !writing) return;
     const toggle = $('#report-enabled');
-    const rotate = $('#report-rotate');
     const refresh = $('#report-refresh');
     const error = $('#report-error');
-    const writing = action !== 'refresh';
-    if (reportPending && !writing) return;
-    if (action === 'rotate' && !window.confirm('确定重置 API 密钥？旧密钥将立即失效，所有调用方都需要更新密钥。')) return;
     const options = { cache: 'no-store' };
-    if (action === 'toggle') Object.assign(options, { method: 'PUT', body: { enabled: toggle.checked } });
-    if (action === 'rotate') options.method = 'POST';
+    if (writing) {
+      toggle.disabled = true;
+      options.method = 'PUT';
+      options.body = { enabled: toggle.checked };
+    }
     refresh.disabled = true;
-    const canRotate = !rotate.disabled;
-    if (writing) toggle.disabled = rotate.disabled = true;
-    const pending = request(action === 'rotate' ? '/api/report-access/rotate' : '/api/report-access', options);
+    const pending = request('/api/report-access', options);
     reportPending = pending; // A write supersedes any older poll.
     try {
       const data = await pending;
@@ -438,7 +426,7 @@
       reportForbidden = false;
       error.hidden = true;
       renderReportAccess(data);
-      if (writing) toast(action === 'rotate' ? 'API 密钥已重置' : (data.enabled ? '已开启外部调用' : '已关闭外部调用'));
+      if (writing) toast(data.enabled ? '已开启外部调用' : '已关闭外部调用');
     } catch (err) {
       if (reportPending !== pending) return;
       if (err.status === 403) {
@@ -447,8 +435,7 @@
         $('#report-state').textContent = '仅限本机';
         error.textContent = '只能在运行 SoulMate 的设备上管理 API。请在该设备上通过本机地址打开面板。';
       } else {
-        if (action === 'toggle') toggle.checked = !toggle.checked;
-        if (writing) { toggle.disabled = false; rotate.disabled = !canRotate; }
+        if (writing) { toggle.checked = !toggle.checked; toggle.disabled = false; }
         if (toggle.disabled) $('#report-state').textContent = '无法读取';
         error.textContent = `无法${writing ? '更新' : '读取'} API 设置：${err.message}`;
         if (writing) toast(error.textContent, 'error');
@@ -459,15 +446,6 @@
         reportPending = null;
         refresh.disabled = false;
       }
-    }
-  }
-
-  async function copyReportKey() {
-    try {
-      await navigator.clipboard.writeText($('#report-key').textContent);
-      toast('密钥已复制');
-    } catch {
-      toast('浏览器未允许复制，请选中完整密钥后手动复制。', 'error');
     }
   }
 
@@ -2382,10 +2360,8 @@ async function onSubmit(event) {
     document.addEventListener('change', onChange);
     document.addEventListener('keydown', onKeydown);
     $('#mic-button').addEventListener('click', toggleMic);
-    $('#report-enabled').addEventListener('change', () => updateReportAccess('toggle'));
-    $('#report-rotate').addEventListener('click', () => updateReportAccess('rotate'));
+    $('#report-enabled').addEventListener('change', () => updateReportAccess(true));
     $('#report-refresh').addEventListener('click', () => updateReportAccess());
-    $('#report-copy').addEventListener('click', copyReportKey);
     document.addEventListener('visibilitychange', pollReportAccess);
     window.addEventListener('pagehide', resetReportAccess);
     window.addEventListener('pageshow', event => { if (event.persisted) pollReportAccess(); });

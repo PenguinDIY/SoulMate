@@ -287,25 +287,13 @@
                 <span class="switch-ui" aria-hidden="true"></span><span id="report-state">正在读取…</span>
               </label>
             </div>
-            <div class="report-key-row">
-              <div>密钥预览 <code id="report-preview">—</code></div>
-              <button class="btn btn-danger btn-sm" type="button" id="report-rotate" disabled>重置密钥</button>
-            </div>
-            <div id="report-secret" hidden>
-              <strong>请立即保存新密钥</strong>
-              <p>离开或重新加载本页后，只能看到预览。</p>
-              <div class="report-key-row">
-                <code id="report-key"></code>
-                <button class="btn btn-primary btn-sm" type="button" id="report-copy">复制密钥</button>
-              </div>
-            </div>
-            <p class="hint">首次开启时生成专用密钥，与面板访问令牌不同。SoulMate 默认只监听本机，开启 API 不会改变监听地址。请勿将服务直接暴露到公网。</p>
+            <p class="hint">开启后，本机程序可直接提交汇报、查询进度和下载音频。关闭后不再接受这些请求，已提交的任务会继续执行。</p>
             <p id="report-error" class="error-banner" role="alert" hidden></p>
           </section>
           <section class="card report-guide">
             <div class="card-head"><div><span class="eyebrow">QUICK START</span><h2>调用说明</h2></div></div>
             <p>服务地址 <code id="report-base"></code></p>
-            <p>所有请求均需携带 <code>Authorization: Bearer &lt;key&gt;</code></p>
+            <p>仅限本机回环地址，无需认证请求头。</p>
             <dl>
               <dt><code>POST /api/reports/v1/audio</code></dt>
               <dd>用 <code>multipart/form-data</code> 的 <code>file</code> 字段上传音频。</dd>

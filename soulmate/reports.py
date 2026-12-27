@@ -1,18 +1,14 @@
-"""Scoped, opt-in reporting API. The panel credential never leaves the panel."""
+"""Opt-in reporting API for local applications."""
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import logging
-import secrets
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
-from fastapi.security import HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .audio import audio_extension
@@ -29,43 +25,23 @@ class ReportAccess:
     def __init__(self, data_dir: Path):
         self.path = data_dir / "report-access.json"
         self.enabled = False
-        self.digest = ""
-        self.preview = ""
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            digest, preview = data["digest"], data["preview"]
-            if not isinstance(preview, str) or not isinstance(digest, str) or len(bytes.fromhex(digest)) != 32:
-                raise ValueError("invalid key metadata")
-            self.digest, self.preview = digest, preview
             self.enabled = data["enabled"] is True
         except FileNotFoundError:
             pass
         except (OSError, ValueError, KeyError, TypeError):
             logging.getLogger(__name__).warning("Invalid report access settings; external access disabled")
 
-    def save(self, enabled: bool, *, rotate: bool = False) -> str | None:
-        digest, preview = self.digest, self.preview
-        key = None
-        if rotate or (enabled and not digest):
-            key = secrets.token_urlsafe(32)
-            digest = hashlib.sha256(key.encode()).hexdigest()
-            preview = key[:4] + "…" + key[-4:]
-        if not digest:
-            return None
-        data = {"enabled": enabled, "digest": digest, "preview": preview}
+    def save(self, enabled: bool) -> None:
         temp = self.path.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        temp.write_text(json.dumps({"enabled": enabled}) + "\n", encoding="utf-8")
         temp.replace(self.path)
-        self.enabled, self.digest, self.preview = enabled, digest, preview
-        return key
+        self.enabled = enabled
 
-    def check(self, request: Request) -> None:
+    def check_enabled(self) -> None:
         if not self.enabled:
             raise HTTPException(403, "汇报 API 已关闭")
-        scheme, _, key = request.headers.get("authorization", "").partition(" ")
-        if (scheme.lower() != "bearer" or not key or
-                not hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(), self.digest)):
-            raise HTTPException(401, "需要有效的汇报 API 密钥", headers={"WWW-Authenticate": "Bearer"})
 
 
 class _Body(BaseModel):
@@ -118,30 +94,21 @@ def report_router(manager: PipelineManager, access: ReportAccess, require_local)
 
     @admin.get("")
     async def activity():
-        return {"enabled": access.enabled, "key_preview": access.preview, **manager.report_activity()}
+        return {"enabled": access.enabled, **manager.report_activity()}
 
     @admin.put("")
     async def update(payload: AccessUpdate):
-        key = access.save(payload.enabled)
-        result = await activity()
-        if key:
-            result["key"] = key
-        return result
+        access.save(payload.enabled)
+        return await activity()
 
-    @admin.post("/rotate")
-    async def rotate():
-        key = access.save(access.enabled, rotate=True)
-        return {**await activity(), "key": key}
-
-    # Middleware authenticates before parsing uploads. Check again at admission:
-    # the user may have disabled access or rotated the key during a long upload.
-    api = APIRouter(prefix=PREFIX, dependencies=[Depends(HTTPBearer())], tags=["外部汇报"])
+    api = APIRouter(prefix=PREFIX, tags=["本机汇报"])
 
     def submit(request: Request, method, *args):
-        access.check(request)
+        # The switch may have changed while FastAPI was reading an upload.
+        access.check_enabled()
         if manager.summary()["active"] >= MAX_ACTIVE:
             raise HTTPException(429, "运行队列已满，请稍后重试")
-        report = {"client": request.client.host if request.client else "", "key_id": access.digest[:16]}
+        report = {"client": request.client.host if request.client else ""}
         try:
             return _result(method(*args, report=report))
         except ValueError as exc:
@@ -169,20 +136,20 @@ def report_router(manager: PipelineManager, access: ReportAccess, require_local)
     async def performance(request: Request, payload: PerformanceReport):
         return submit(request, manager.submit_performance, [part.model_dump(exclude_none=True) for part in payload.segments])
 
-    def lookup(request: Request, run_id: str):
-        access.check(request)
+    def lookup(run_id: str):
+        access.check_enabled()
         run = manager.get_run(run_id)
-        if not run or run.get("report", {}).get("key_id") != access.digest[:16]:
+        if not run or not run.get("report"):
             raise HTTPException(404, "汇报不存在或已过期")
         return run
 
     @api.get("/runs/{run_id}")
-    async def status(request: Request, run_id: str):
-        return _result(lookup(request, run_id))
+    async def status(run_id: str):
+        return _result(lookup(run_id))
 
     @api.get("/runs/{run_id}/audio")
-    async def output(request: Request, run_id: str):
-        lookup(request, run_id)
+    async def output(run_id: str):
+        lookup(run_id)
         path = manager.output_path(run_id)
         if not path or not path.is_file():
             raise HTTPException(404, "尚无合成音频")
