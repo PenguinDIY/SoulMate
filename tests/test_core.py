@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from soulmate.adapters.base import ASRResult, AdapterError, HealthResult, LLMResult, TTSChunk, TTSResult
 from soulmate.adapters.tts import CosyVoiceAdapter
 from soulmate.adapters.llm import AnimusAdapter
-from soulmate.adapters.wake import ManualWakeAdapter, PollResult, WakeRecording
+from soulmate.adapters.wake import KWSWakeAdapter, ManualWakeAdapter, PollResult, WakeRecording
 from soulmate.playback import PlaybackError
 from soulmate.app import create_app
 from soulmate.audio import (
@@ -1878,9 +1878,28 @@ def test_run_retention_prunes_older_runs(tmp_path):
         assert client.get(f"/api/runs/{first}").status_code == 404
 
 
-def test_watcher_receives_and_enqueues_recordings(tmp_path):
+def test_direct_events_submit_once(tmp_path):
+    from unittest.mock import AsyncMock
+    store = make_store(tmp_path, wake_kind="kws")
+    adapter = KWSWakeAdapter(store.config["modules"]["wake"])
+    record = {"mode": "direct", "id": "rec-1"}
+    adapter._get_json = AsyncMock(return_value={"last_id": 3, "events": [
+        {"id": 2, "type": "recording_saved", "data": {"recording": record}},
+        {"id": 3, "type": "direct_ready", "data": {"recording": dict(record, transcript="ok")}},
+    ]})
+    adapter._get_bytes = AsyncMock(return_value=(make_wav(), {}))
+    result = asyncio.run(adapter.poll(1))
+    assert result.cursor == 3
+    assert [r.metadata["transcript"] for r in result.recordings] == ["ok"]
+    adapter._get_bytes.assert_awaited_once()
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_watcher_receives_and_enqueues_recordings(tmp_path, direct):
     store = make_store(tmp_path, wake_kind="kws", wake_enabled=True)
     wake = FakeWake()
+    if direct:
+        wake.recording.metadata.update(mode="direct", transcript="你好小智，保留前缀")
     asr = FakeASR(text="你好小智，测试开始")
     tts = FakeTTS()
     app = make_app(
@@ -1899,8 +1918,8 @@ def test_watcher_receives_and_enqueues_recordings(tmp_path):
         assert run is not None, "watcher did not enqueue a recording"
         assert run["status"] == "succeeded", run
         assert run["origin"] == "kws"
-        assert run["input"]["recording"] == {"id": "rec-1"}
-        assert run["transcript"] == "测试开始"
+        assert run["input"]["recording"] == wake.recording.metadata
+        assert run["transcript"] == ("你好小智，保留前缀" if direct else "测试开始")
         assert wake.baseline_calls == 1
         assert wake.poll_cursors[0] == 5
 

@@ -898,11 +898,16 @@ function renderModuleTabs() {
     const settings = remote.settings || {};
     const kernel = remote.kernel || {};
     return `<form id="kws-remote-form" class="remote-block">
-      <div class="remote-title">唤醒内核 <span class="badge ${kernel.running ? 'ok' : 'muted'}">${esc(kernel.state || '未知')}</span></div>
+      <div class="remote-title">KWS 内核 <span class="badge ${kernel.running ? 'ok' : 'muted'}">${esc(kernel.state || '未知')}</span></div>
       <div class="form-grid">
+        ${settings.mode ? `<div class="field is-full"><label>监听模式
+          <select name="mode"><option value="wake">唤醒词模式</option>
+          <option value="direct" ${settings.mode === 'direct' ? 'selected' : ''}>麦克风直录</option></select></label>
+          <small>● 发送端${({connected:'已连接',disconnected:'已断开'})[kernel.transmitter?.state] || '未知'}（推断）${kernel.session?.mode === 'direct' ? ' · 已录 ' + Number(kernel.session.elapsed) + ' 秒' : ''}</small>
+          <small>直录不校验声纹，关机后自动转写。请在 KWS 界面检测硬件。</small></div>` : ''}
         <div class="field"><span class="field-label">说话人阈值</span><input type="number" name="speaker_threshold" min="0" max="1" step="0.01" value="${esc(settings.speaker_threshold ?? '')}"></div>
         <div class="field"><span class="field-label">唤醒阈值</span><input type="number" name="wake_threshold" min="0" max="1" step="0.01" value="${esc(settings.wake_threshold ?? '')}"></div>
-        <div class="field is-full"><label class="check-line"><input type="checkbox" name="auto_transcribe" ${settings.auto_transcribe ? 'checked' : ''}><span>KWS 录音后自动转写</span><small>建议关闭：SoulMate 管线会调用 ASR。</small></label></div>
+        <div class="field is-full"><label class="check-line"><input type="checkbox" name="auto_transcribe" ${settings.auto_transcribe ? 'checked' : ''}><span>唤醒模式录音后自动转写</span><small>建议关闭：SoulMate 管线会调用 ASR。</small></label></div>
       </div>
       <div class="remote-actions">
         <button class="btn btn-ghost btn-sm" type="submit">保存 KWS 设置</button>
@@ -2233,6 +2238,7 @@ async function onSubmit(event) {
         speaker_threshold: Number(form.elements.speaker_threshold.value),
         wake_threshold: Number(form.elements.wake_threshold.value),
         auto_transcribe: form.elements.auto_transcribe.checked,
+        ...(form.elements.mode ? {mode: form.elements.mode.value} : {}),
       };
       try {
         await request('/api/modules/wake/remote', { method: 'PUT', body: payload });

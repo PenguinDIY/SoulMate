@@ -161,7 +161,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Port 87
 
 “模块管理 → 唤醒”的远端卡片可读写 KWS 的 `speaker_threshold`（**命令段**声纹余弦阈值，KWS 默认 `0.45`）、`wake_threshold`（**唤醒段**声纹余弦阈值，KWS 默认 `0.40`）以及 `auto_transcribe`（KWS 保存录音后是否自行转写）。远端更新只接受这三个字段，其它键返回 400；唤醒词关键词命中阈值（KWS 的 `kws.keywords_threshold`，默认 `0.25`）属于 KWS 自己的设置，不是声纹阈值，也不在 SoulMate 的远端字段中，请在 KWS WebUI 调整。SoulMate 管线始终会对收到的录音执行自己的 ASR 阶段，`auto_transcribe` 只影响 KWS 侧行为。
 
-声纹需要先在 KWS 中注册说话人（enrollment）并保留至少一个 profile。若 KWS 开启 `require_enrollment` 或 `verify_wake_word`，没有可用声纹时录音可能不会通过校验，SoulMate 也不会收到可处理的 `recording_saved` 事件。
+在 KWS 远端设置选择「麦克风直录」后，发送端开机开始录音，关机保存。此模式不校验声纹，也不会剥离转写开头的唤醒词。请先在 KWS 页面检测麦克风。启用监听后，直录内容会进入 SoulMate 对话管线。
+
+唤醒模式的声纹需要先在 KWS 中注册说话人（enrollment）并保留至少一个 profile。若 KWS 开启 `require_enrollment` 或 `verify_wake_word`，没有可用声纹时录音可能不会通过校验，SoulMate 也不会收到可处理的 `recording_saved` 事件。
 
 **唤醒词剥离**（`soulmate/audio.py` 的 `strip_wake_prefix`）：只在转写**开头**匹配，不删句中出现的词；比较时忽略空白和 Unicode 标点，所以唤醒词内部的标点/空格、以及开头的标点均可容忍，例如 `你好，小智！今天……` 会剥成 `今天……`；大小写不敏感，唤醒词按长度从长到短匹配，成功后移除前缀及其后紧跟的空白/标点。它不做同音字纠正或模糊匹配（如 ASR 把“小智”写成“小志”通常不匹配），请同时核对 KWS 的唤醒词和 SoulMate 的 `wake_words`。
 
@@ -296,7 +298,7 @@ Avatar 是一个独立的 Node.js 项目（[PenguinDIY/Avatar](https://github.co
 
 1. 仅当 `wake` 启用且适配器为 `kws`（`supports_watch`）时启动监听任务；`manual` 永不轮询。
 2. 启动时先取一次基线（读取 KWS 最新事件 ID），只处理比它更新的事件。**重启 SoulMate 或保存配置后不会补播启动前积压的旧录音**。
-3. 每轮用 `after=<cursor>&limit=200` 拉取事件，只处理 `type == "recording_saved"`、未被拒绝且带录音 ID 的事件，下载音频后交给管线；`triggered` 计数记录触发次数。
+3. 每轮用 `after=<cursor>&limit=200` 拉取事件，唤醒模式处理 `recording_saved`，直录只处理 `direct_ready` 并优先复用 KWS 转写结果，缺少文本时再调用本地 ASR。对未被拒绝且带录音 ID 的事件，下载音频后交给管线；`triggered` 计数记录触发次数。
 4. 游标推进到本批最后一个事件 ID（无事件时用 `last_id`）；若 KWS 事件日志重置导致 `last_id < cursor`，则改为从 `0` 重新拉取。游标只存在于监听任务内存，不写入配置或数据库；监听器出错时等待后重试。
 5. 单条录音下载失败会记入 `last_error` 并继续处理其它事件，这一轮游标仍会推进，因此不会自动重试失败的旧录音。切换适配器、保存配置或停止服务会重建监听任务并从新基线开始，期间的录音也不会被补处理。
 
@@ -382,7 +384,7 @@ with httpx.Client(base_url="http://127.0.0.1:50050", timeout=60, trust_env=False
 | POST | `/api/modules/tts/studio/stop` | 本机请求 Studio 正常关闭，忙或身份不匹配时返回 409；不关闭 Runtime 或 Full |
 | POST | `/api/modules/{role}/test` | 立即执行模块健康检查，返回延迟与详情 |
 | GET | `/api/modules/{role}/remote` | 读取远端信息（KWS 内核与阈值、Animus provider/人格/会话、CosyVoice 音色与显存搬运状态、Avatar 展示状态/动作等） |
-| PUT | `/api/modules/wake/remote` | 更新 KWS 的 `speaker_threshold`、`wake_threshold`、`auto_transcribe` |
+| PUT | `/api/modules/wake/remote` | 更新 KWS 的 `mode`（`wake` / `direct`）、`speaker_threshold`、`wake_threshold`、`auto_transcribe` |
 | POST | `/api/modules/avatar/display` | `{"mode":"web"}` 或 `{"mode":"desktop"}`；返回 `ok, applied, mode, message`。仅保存时 `applied=false`，切换失败返回 502 和详情 |
 | POST | `/api/modules/{role}/actions` | 远端动作：KWS `restart`/`enable`/`disable`；Animus `switch_persona`/`set_default_model`/`reset_latest_session`；CosyVoice `offload`/`load`（`load` 可带 `force: true`）；Avatar `enter`/`leave`/`stop`/`action`（`action` 需带 `name`） |
 | POST | `/api/modules/{role}/stop` | 仅停止该模块匹配的本机进程，返回 `ok`、`state`、`pids` 和 `message`；未运行时为 `not_running` |

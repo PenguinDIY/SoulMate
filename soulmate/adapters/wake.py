@@ -113,12 +113,15 @@ class KWSWakeAdapter(BaseAdapter):
         recordings: list[WakeRecording] = []
         errors: list[str] = []
         for event in events:
-            if event.get("type") != "recording_saved":
+            if event.get("type") not in ("recording_saved", "direct_ready"):
                 continue
             payload = event.get("data") or {}
             if payload.get("accepted") is False:
                 continue
             record = payload.get("recording") or {}
+            # Direct mode publishes one final event after KWS has attempted ASR.
+            if record.get("mode") == "direct" and event.get("type") != "direct_ready":
+                continue
             record_id = str(record.get("id") or "")
             if not record_id:
                 continue
@@ -157,7 +160,8 @@ class KWSWakeAdapter(BaseAdapter):
             "health": health.as_dict(),
             "kernel": {
                 key: kernel.get(key)
-                for key in ("running", "enabled", "state", "error", "wake_words", "speaker", "models_loaded")
+                for key in ("running", "enabled", "state", "error", "wake_words", "speaker", "models_loaded",
+                            "mode", "transmitter", "session")
             },
             "asr": state.get("asr") or {},
             "settings": state.get("settings") or {},
@@ -166,7 +170,7 @@ class KWSWakeAdapter(BaseAdapter):
         }
 
     async def remote_update(self, payload: dict[str, Any]) -> dict[str, Any]:
-        allowed = {"speaker_threshold", "wake_threshold", "auto_transcribe"}
+        allowed = {"mode", "speaker_threshold", "wake_threshold", "auto_transcribe"}
         unknown = set(payload) - allowed
         if unknown:
             raise ValueError("Unknown settings: " + ", ".join(sorted(unknown)))

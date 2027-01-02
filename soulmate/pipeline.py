@@ -1928,29 +1928,35 @@ class PipelineManager:
             return
         if run["input"]["type"] == "audio":
             self._start_stage(run, "asr")
-            if not modules["asr"].get("enabled"):
-                raise _StageFailure("asr", "ASR module is disabled")
-            source = self.input_path(run["id"])
-            if source is None or not source.is_file():
-                raise _StageFailure("asr", "Input audio file is missing")
             input_data = run.get("input") or {}
-            try:
-                audio = source.read_bytes()
-            except OSError as exc:
-                raise _StageFailure("asr", _error_text(exc)) from exc
-            try:
-                result = await adapters["asr"].transcribe(
-                    audio,
-                    str(input_data.get("filename") or source.name),
-                    str(input_data.get("content_type") or "audio/wav"),
-                )
-            except Exception as exc:  # noqa: BLE001
-                raise _StageFailure("asr", _error_text(exc)) from exc
-            raw = str(_result_field(result, "text", "") or "").strip()
+            recording = input_data.get("recording") or {}
+            direct = run.get("origin") == "kws" and recording.get("mode") == "direct"
+            raw = str(recording.get("transcript") or "").strip() if direct else ""
+            if raw:
+                result = {"language": ""}
+            else:
+                if not modules["asr"].get("enabled"):
+                    raise _StageFailure("asr", "ASR module is disabled")
+                source = self.input_path(run["id"])
+                if source is None or not source.is_file():
+                    raise _StageFailure("asr", "Input audio file is missing")
+                try:
+                    audio = source.read_bytes()
+                except OSError as exc:
+                    raise _StageFailure("asr", _error_text(exc)) from exc
+                try:
+                    result = await adapters["asr"].transcribe(
+                        audio,
+                        str(input_data.get("filename") or source.name),
+                        str(input_data.get("content_type") or "audio/wav"),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    raise _StageFailure("asr", _error_text(exc)) from exc
+                raw = str(_result_field(result, "text", "") or "").strip()
             run["transcript_raw"] = raw
             wake = modules.get("wake") or {}
             wake_options = wake.get("options") or {}
-            if wake_options.get("strip_wake_word"):
+            if not direct and wake_options.get("strip_wake_word"):
                 transcript = strip_wake_prefix(raw, self._config.get("wake_words") or [])
             else:
                 transcript = raw
